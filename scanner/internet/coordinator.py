@@ -26,6 +26,10 @@ worker is gone without a record of its end (the coordinator died, or was stopped
 and continues in place from the units already committed to the shard's fact store. A stage that failed stays failed across
 restarts of the coordinator, with its attempt count; only ``retry_failed`` (``--retry-failed``) gives it fresh attempts.
 
+A network or favicon stage that shows no sign of life for long (``watchdog.py``, knobs ``network_hang_minutes``, ``favicon_hang_minutes``,
+``hang_ignores_limiter_outage``) is ended and started again without using an attempt, ``hung_stage_restarts`` times per shard
+(the sum of ``hang_restarts`` over its stage records); a hang after that is an ordinary failed attempt.
+
 A ZMap sweep unit that is lost after the zmap stage was marked done (missing from the fact store, or reported by the network
 worker with ``EXIT_ZMAP_MISSING``) sends the shard back to a pending zmap stage. The sweep then repeats only the missing
 units, because the finished ones are kept in the store. Such a return is counted in ``resweeps`` and capped at ``max_attempts``.
@@ -50,6 +54,7 @@ from scanner.internet import campaign
 from scanner.internet import measure as measure_mod
 from scanner.internet import preflight as pre
 from scanner.internet import resume as resume_mod
+from scanner.internet import watchdog as watchdog_mod
 
 try:
     import fcntl
@@ -398,6 +403,8 @@ def _try_zmap_lock(path: Path) -> int | None | bool:
 class _Job:
     def __init__(self, shard: int, stage: str, proc: Any) -> None:
         self.shard, self.stage, self.proc, self.started = shard, stage, proc, time.monotonic()
+        self.born = 0.0             # injected clock at the start; the watchdog's idle timer begins here
+        self.hung = False           # the watchdog has ended this worker as hung
 
 
 def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, log: Callable[[str], None] = _stamped_print,
@@ -461,7 +468,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             if st["status"] == "failed":
                 if retry_failed:
                     log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: failed earlier ({st.get('error')}); trying again with fresh attempts")
-                    st.update(status="pending", attempts=0, stalls=0, owner_pid=None, stop_reason=None, limiter_parks=0, not_before=None)
+                    st.update(status="pending", attempts=0, stalls=0, owner_pid=None, stop_reason=None, limiter_parks=0, not_before=None, hang_restarts=0)
                 elif skip_failed and st.get("stop_reason") in (None, "crashed"):
                     skipped_failed.append({"shard": i, "stage": name, "detail": str(st.get("error"))})
                     log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: failed earlier ({st.get('error')}); skipped, the other shards go on")
@@ -495,6 +502,12 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                                         proc_root=proc_root, sys_root=sys_root)
     for i, name, attempt_no in orphans:
         meas.orphan_attempt(i, name, attempt_no)
+    tuning = getattr(cfg, "tuning", None)
+    hang_cap = getattr(tuning, "hung_stage_restarts", 3)
+    dog = watchdog_mod.Watchdog(network_minutes=getattr(tuning, "network_hang_minutes", 20), favicon_minutes=getattr(tuning, "favicon_hang_minutes", 120),
+                                ignore_limiter_outage=getattr(tuning, "hang_ignores_limiter_outage", True), proc_root=proc_root, clock=clock)
+    dog_probe: dict[str, Any] = {"at": float("-inf"), "problem": None}
+    dog_failed = False
 
     jobs: dict[tuple[int, str], _Job] = {}
     stopping: dict[str, Any] | None = None        # hard stop: children are asked to end, nothing starts
@@ -542,7 +555,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         st.update(status="running", owner_pid=pid, started_at=now, heartbeat=now, finished_at=None, error=None, not_before=None,
                   **(process_identity(pid) or {"owner_start": None, "owner_boot": None}))
         entry["status"] = derive_status(entry["stages"])
-        jobs[(i, name)] = _Job(i, name, proc)
+        jobs[(i, name)] = job = _Job(i, name, proc)
+        job.born = clock()
         meas.attempt_start(i, name, st["attempts"] + 1, Path(entry["run_dir"]), st.get("limiter_parks", 0))
         meas.decision(i, name, "start", "prerequisite stage done and a slot is free" if name != "zmap" else "no sweep running and nothing holds it back",
                       attempt=st["attempts"] + 1, running_now=count(name), parks=st.get("limiter_parks", 0))
@@ -595,12 +609,21 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                     f"not counted, trying again in {wait} s (park {parks + 1}/{MAX_LIMITER_PARKS})")
                 return
             raise_alert(i, name, parks)
+        # job.hung must keep winning over any negative-return-code mapping added below: a watchdog SIGKILL is never a memory kill
+        hangs = sum(s.get("hang_restarts", 0) for s in entry["stages"].values())
+        if job.hung and stopping is None and rc != 0 and hangs < hang_cap:
+            st.update(status="pending", hang_restarts=st.get("hang_restarts", 0) + 1, error="the stage was restarted after it froze")
+            entry["status"] = derive_status(entry["stages"])
+            log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} was restarted after it froze; not counted "
+                f"(hang restart {hangs + 1}/{hang_cap} of this shard)")
+            return
         if rc == EXIT_RECYCLE or (stopping is not None and rc != 0):
             st.update(status="pending")
             entry["status"] = derive_status(entry["stages"])
             log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} ends without a result ({'recycle' if rc == EXIT_RECYCLE else 'stopped'}); not counted")
             return
         how = (f"exited 0 but the manifest does not show the {name} stage as finished" if rc == 0
+               else "ended after it froze (restart cap used up)" if job.hung
                else f"killed by signal {-rc}" if rc < 0 else f"exited with code {rc}")
         st["error"] = how[:500]
         if rc == EXIT_REFUSED:
@@ -661,6 +684,63 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             probe["logged"] = now_m
             log(f"[coordinator] the limiter daemon does not answer ({probe['problem']}); no stage starts until it does")
         return False
+
+    def limiter_down() -> bool:
+        """Is the limiter daemon away right now? Probed on the injected clock; False when no limiter is in use."""
+        if limiter_probe is None or not limiter_socket_of(cfg):
+            return False
+        wall = clock()
+        if wall - dog_probe["at"] >= (LIMITER_PROBE_FRESH if dog_probe["problem"] is None else LIMITER_PROBE_RETRY):
+            try:
+                dog_probe["problem"] = limiter_probe(cfg)
+            except Exception as exc:                # a probe that fails is a limiter that does not answer
+                dog_probe["problem"] = f"{type(exc).__name__}: {exc}"
+            dog_probe["at"] = wall
+        return dog_probe["problem"] is not None
+
+    def keep_stacks(i: int, name: str) -> None:
+        """Copy the dump of a hung stage out of its shard folder: the next attempt truncates ``raw/stacks.txt``."""
+        try:
+            src = Path(shards[i]["run_dir"]) / "raw" / "stacks.txt"
+            if src.is_file() and src.stat().st_size > 0:
+                folder = cdir / "stacks"
+                folder.mkdir(parents=True, exist_ok=True)
+                n = sum(s.get("hang_restarts", 0) for s in shards[i]["stages"].values()) + 1
+                (folder / f"{name}-{i}-hang{n}.txt").write_bytes(src.read_bytes())
+        except OSError:
+            pass
+
+    def check_hangs() -> None:
+        """Look for frozen stages; a stage with no sign of life is dumped (when it can be) and then ended as hung.
+        Never raises: the watchdog is an extra and the loop must go on without it."""
+        nonlocal dog_failed
+        try:
+            down = dog.ignore_outage and limiter_down()
+            running = {k: (j.proc.pid, Path(shards[k[0]]["run_dir"]), j.born) for k, j in jobs.items()
+                       if isinstance(getattr(j.proc, "pid", None), int)}
+            for hang in dog.check(running, down):
+                job = jobs.get(hang.key)
+                if job is None or job.hung:
+                    continue
+                i, name = hang.key
+                where = f"shard {i + 1}/{cfg.shards} {name}"
+                if hang.action == "dump":
+                    log(f"[coordinator] {where}: no sign of life for {hang.idle / 60:.0f} min; asking the worker for a stack dump")
+                    meas.decision(i, name, "hang_dump", "no sign of life", idle_seconds=round(hang.idle))
+                    with contextlib.suppress(OSError, ValueError):
+                        job.proc.send_signal(watchdog_mod.USR1)
+                    continue
+                job.hung = True
+                meas.set_cause(i, name, "hang")
+                keep_stacks(i, name)
+                meas.decision(i, name, "hang_restart", "no sign of life", idle_seconds=round(hang.idle),
+                              hang_restarts=shards[i]["stages"][name].get("hang_restarts", 0), cap=hang_cap)
+                log(f"[coordinator] {where}: no sign of life for {hang.idle / 60:.0f} min; ending the worker")
+                _kill_tree(job.proc)
+        except Exception as exc:
+            if not dog_failed:
+                dog_failed = True
+                log(f"[coordinator] the hang check failed and is skipped: {type(exc).__name__}: {exc}")
 
     def reopen_zmap(i: int, why: str) -> None:
         """Send shard ``i`` back to a pending zmap stage; the sweep repeats the missing units only."""
@@ -734,6 +814,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 settle(job, rc)
             now_m = time.monotonic()
             meas.poll({k: getattr(j.proc, "pid", None) for k, j in jobs.items()}, state)
+            if jobs and stopping is None and dog.enabled() and dog.due():
+                check_hangs()
             if Path(cfg.kill_switch_file).exists():
                 ask_stop("kill_switch", f"{cfg.kill_switch_file} exists")
             if stopping is not None and jobs and now_m - stop_asked > STOP_GRACE_SECONDS:

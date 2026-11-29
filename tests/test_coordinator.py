@@ -41,7 +41,8 @@ class FakeProc:
 
     def send_signal(self, sig):
         self.signals.append(sig)
-        self.rc = -int(sig)
+        if sig != getattr(signal, "SIGUSR1", None):     # a stack-dump request does not end a worker
+            self.rc = -int(sig)
 
     def kill(self):
         self.rc = -9

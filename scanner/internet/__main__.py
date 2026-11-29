@@ -316,14 +316,49 @@ def _limiter_failure_only(manifest: dict) -> bool:
     return len(named) == len(texts) and bool(named or kinds)
 
 
+def _install_stack_dump(args, cfg):
+    """SIGUSR1 writes every thread's stack to ``stacks/<stage>-<shard>.txt`` in the campaign directory (POSIX), so that the
+    coordinator's hang check can ask for a dump. Returns the function that undoes it; does nothing where there is no SIGUSR1."""
+    try:
+        import faulthandler
+        import signal
+        usr1 = getattr(signal, "SIGUSR1", None)
+        if usr1 is None or not hasattr(faulthandler, "register") or args.stage is None or args.shard is None:
+            return lambda: None
+        from scanner.internet import campaign
+        folder = campaign.campaign_dir(cfg) / "stacks"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{args.stage}-{args.shard}.txt"
+        fh = open(path, "a", encoding="utf-8")
+        faulthandler.register(usr1, file=fh, all_threads=True)
+    except Exception:
+        return lambda: None
+
+    def release() -> None:
+        try:
+            faulthandler.unregister(usr1)
+        except Exception:
+            pass
+        try:
+            fh.close()
+            if path.stat().st_size == 0:
+                path.unlink()
+            folder.rmdir()                      # only while it is empty; another stage's file keeps it
+        except OSError:
+            pass
+    return release
+
+
 def _stage_worker(args, cfg) -> int:
     """``_run_stage_worker`` with the start wait of the limiter client defaulted for this call only."""
+    release_stacks = _install_stack_dump(args, cfg)
     import os
     key = "SCANNER_LIMITER_START_WAIT"
     was_set = key in os.environ
     try:
         return _run_stage_worker(args, cfg)
     finally:
+        release_stacks()
         if not was_set:
             os.environ.pop(key, None)
 
