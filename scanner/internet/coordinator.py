@@ -43,9 +43,11 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from scanner.internet import campaign
+from scanner.internet import measure as measure_mod
 from scanner.internet import preflight as pre
 from scanner.internet import resume as resume_mod
 
@@ -407,7 +409,8 @@ def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, lo
                   retry_failed: bool = False, zmap_lock: Path | str | None = None, worker_args: tuple[str, ...] = (),
                   allow_per_process_limits: bool = False, skip_failed: bool = False,
                   limiter_probe: Callable[[Any], str | None] | None = None,
-                  clock: Callable[[], float] = time.time) -> dict[str, Any]:
+                  clock: Callable[[], float] = time.time, proc_root: Path | str = "/proc",
+                  sys_root: Path | str = "/sys") -> dict[str, Any]:
     """Run the campaign with decoupled stages; returns the same result record as the other campaign modes.
 
     ``retry_failed`` gives stages that failed in an earlier run fresh attempts (and a fresh count of limiter parks); without it
@@ -426,7 +429,8 @@ def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, lo
     try:
         return _coordinate(cfg, span, Path(config_path), confirm, log, network_workers, favicon_workers, archive,
                            spawn or _spawn_process, tick, sleep, alive, egress or (lambda c: pre.current_egress(c)), max_attempts,
-                           retry_failed, zmap_lock_path(cfg, zmap_lock), tuple(worker_args), skip_failed, limiter_probe, clock)
+                           retry_failed, zmap_lock_path(cfg, zmap_lock), tuple(worker_args), skip_failed, limiter_probe, clock,
+                           proc_root, sys_root)
     finally:
         lock.unlink(missing_ok=True)
 
@@ -435,7 +439,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 archive: Any, spawn: Callable[[list[str], tuple[int, ...]], Any], tick: float, sleep: Callable[[float], None],
                 alive: Callable[[int | None], bool], egress: Callable[[Any], str | None], max_attempts: int,
                 retry_failed: bool, lock_path: Path, worker_args: tuple[str, ...], skip_failed: bool = False,
-                limiter_probe: Callable[[Any], str | None] | None = None, clock: Callable[[], float] = time.time) -> dict[str, Any]:
+                limiter_probe: Callable[[Any], str | None] | None = None, clock: Callable[[], float] = time.time,
+                proc_root: Path | str = "/proc", sys_root: Path | str = "/sys") -> dict[str, Any]:
     cdir = campaign.campaign_dir(cfg)
     cdir.mkdir(parents=True, exist_ok=True)
     path = cdir / "campaign.json"
@@ -450,6 +455,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     # resume: a stage left running by a coordinator that is gone returns to pending, same attempt
     halted: dict[str, Any] | None = None          # a stage failed for good: running children finish, nothing starts
     skipped_failed: list[dict[str, Any]] = []     # with skip_failed: the stages that failed for good while the others went on
+    orphans: list[tuple[int, str, int]] = []      # stages left running by an earlier coordinator: attempts whose end was never seen
     for i, entry in shards.items():
         for name, st in entry["stages"].items():
             if st["status"] == "failed":
@@ -469,6 +475,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 continue
             if owner_alive(st, alive):
                 raise campaign.CampaignLocked(f"stage worker {st['owner_pid']} ({name} of shard {i}) from an earlier coordinator is still running")
+            orphans.append((i, name, st["attempts"] + 1))
             if stage_done_in(name, campaign._manifest(Path(entry["run_dir"]))):
                 st.update(status="done", owner_pid=None, finished_at=_now(), error=None)
                 log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: finished before the earlier coordinator ended; not repeating it")
@@ -477,6 +484,17 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: worker is gone, continuing in place (attempt {st['attempts'] + 1})")
         entry["status"] = derive_status(entry["stages"])
     campaign._write_json(path, state, compact=True)
+    mounts = {"output": Path(cfg.output_dir), "campaign": cdir, **({"archive": archive.dest} if archive is not None else {})}
+    try:
+        meas = measure_mod.Measurements(cdir, getattr(cfg, "measure", None), clock=clock, proc_root=proc_root, sys_root=sys_root,
+                                        mounts=mounts, log=log, archive_configured=archive is not None,
+                                        codes={EXIT_RECYCLE: "recycle", EXIT_LIMITER: "limiter", EXIT_ZMAP_MISSING: "zmap_missing", EXIT_REFUSED: "refused"})
+    except Exception as exc:                        # the streams are optional: carry on with all of them off
+        log(f"[coordinator] measurement streams are off: {type(exc).__name__}: {exc}")
+        meas = measure_mod.Measurements(cdir, SimpleNamespace(**{k: False for k in measure_mod.SWITCH.values()}), clock=clock,
+                                        proc_root=proc_root, sys_root=sys_root)
+    for i, name, attempt_no in orphans:
+        meas.orphan_attempt(i, name, attempt_no)
 
     jobs: dict[tuple[int, str], _Job] = {}
     stopping: dict[str, Any] | None = None        # hard stop: children are asked to end, nothing starts
@@ -498,6 +516,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             stopping = {"shard": None, "reason": reason, "detail": detail}
             stop_asked = time.monotonic()
             log(f"[coordinator] stopping: {reason}: {detail}")
+            meas.decision(None, None, "stop", reason, detail=detail, running=len(jobs))
             for j in jobs.values():
                 with contextlib.suppress(OSError):
                     if j.proc.poll() is None:
@@ -524,17 +543,28 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                   **(process_identity(pid) or {"owner_start": None, "owner_boot": None}))
         entry["status"] = derive_status(entry["stages"])
         jobs[(i, name)] = _Job(i, name, proc)
+        meas.attempt_start(i, name, st["attempts"] + 1, Path(entry["run_dir"]), st.get("limiter_parks", 0))
+        meas.decision(i, name, "start", "prerequisite stage done and a slot is free" if name != "zmap" else "no sweep running and nothing holds it back",
+                      attempt=st["attempts"] + 1, running_now=count(name), parks=st.get("limiter_parks", 0))
         swept_ok.discard(i)
         dirty = True
         log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} started (attempt {st['attempts'] + 1}, pid {st['owner_pid']})")
 
     def settle(job: _Job, rc: int) -> None:
+        st = shards[job.shard]["stages"][job.stage]
+        before = st["attempts"]
+        manifest = campaign._manifest(Path(shards[job.shard]["run_dir"]))
+        _settle(job, rc, manifest)
+        meas.attempt_end(job.shard, job.stage, rc, st, before, stopping is not None, manifest)
+        meas.decision(job.shard, job.stage, "settle", f"worker ended with {rc}", status=st["status"], counted=st["attempts"] > before,
+                      attempts=st["attempts"], parks=st.get("limiter_parks", 0), not_before=st.get("not_before"))
+
+    def _settle(job: _Job, rc: int, manifest: dict[str, Any]) -> None:
         nonlocal halted, dirty, stopping
         i, name = job.shard, job.stage
         entry, st = shards[i], shards[i]["stages"][name]
         dirty = True
         st.update(owner_pid=None, owner_start=None, owner_boot=None, heartbeat=_now())
-        manifest = campaign._manifest(Path(entry["run_dir"]))
         if rc == 0 and stage_done_in(name, manifest):
             if name == "network" and manifest.get("zero_responsive"):
                 st.update(status="failed", stop_reason="zero_responsive", error="no endpoint answered although every tool ran cleanly")
@@ -618,9 +648,11 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             probe["problem"], probe["at"] = limiter_probe(cfg), now_m
         if probe["problem"] is None:
             probe["since"], probe["alerted"] = None, False
+            meas.decision_if_changed("limiter", None, None, None, "release_starts", "the limiter daemon answers")
             return True
         if probe["since"] is None:
             probe["since"] = now_m
+        meas.decision_if_changed("limiter", probe["problem"], None, None, "hold_starts", "the limiter daemon does not answer", problem=probe["problem"])
         if not probe["alerted"] and not jobs and now_m - probe["since"] >= LIMITER_PROBE_ALERT:
             probe["alerted"] = True
             write_alert(f"the limiter daemon has not answered for {now_m - probe['since']:.0f} s and no stage is running "
@@ -645,6 +677,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             _stop_for(i, "zmap", "crashed", f"zmap of shard {i} {zst['error']}")
             return
         zst.update(status="pending", attempts=0, owner_pid=None, finished_at=None, error=why[:500])
+        meas.decision(i, "zmap", "reopen", why, resweeps=zst["resweeps"], cap=max_attempts)
         nst.update(status="pending", owner_pid=None)
         entry["status"] = derive_status(entry["stages"])
         log(f"[coordinator] shard {i + 1}/{cfg.shards} zmap: {why}; sweeping the missing units again ({zst['resweeps']}/{max_attempts})")
@@ -671,6 +704,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             return
         if halted is None:
             halted = {"shard": i, "reason": reason, "detail": detail, "stage": name}
+            meas.decision(i, name, "halt", reason, detail=detail, running=len(jobs))
             log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: {reason}; nothing further starts, running stages finish")
 
     def count(name: str) -> int:
@@ -699,6 +733,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 del jobs[key]
                 settle(job, rc)
             now_m = time.monotonic()
+            meas.poll({k: getattr(j.proc, "pid", None) for k, j in jobs.items()}, state)
             if Path(cfg.kill_switch_file).exists():
                 ask_stop("kill_switch", f"{cfg.kill_switch_file} exists")
             if stopping is not None and jobs and now_m - stop_asked > STOP_GRACE_SECONDS:
@@ -710,6 +745,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                     shards[i]["stages"][name]["heartbeat"] = _now()
                 dirty = True
             blocked_zmap: str | None = None
+            nxt: list[int] = []
             if stopping is None and halted is None:
                 for name, limit, needs in (("favicon", f_workers, "network"), ("network", n_workers, "zmap")):
                     for i in pending(name, needs):
@@ -737,7 +773,9 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                             notes.discard("lock")
                             try:
                                 if archive is not None:
+                                    moved_before, moved_at = meas.archived_marks(state), clock()
                                     campaign.archive_finished(cfg, state, archive, log)
+                                    meas.archive_moves(state, moved_before, moved_at)
                                 seen = egress(cfg)
                                 if seen is None:
                                     egress_unknown += 1
@@ -752,7 +790,13 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                             finally:
                                 if isinstance(lock_fd, int):
                                     os.close(lock_fd)          # a started worker (and ZMap) holds the lock from here on
+            if stopping is None and halted is None:
+                meas.decision_if_changed("blocked", blocked_zmap, nxt[0] if blocked_zmap and nxt else None, "zmap",
+                                         "hold_sweep" if blocked_zmap else "release_sweep", blocked_zmap or "no hold",
+                                         detail=disk_detail if blocked_zmap == "disk" else None)
+            meas.coord_state(shards, jobs, stopping, halted, blocked_zmap, probe["problem"] is not None)
             if dirty:
+                state["measure"] = meas.counters()
                 campaign._write_json(path, state, compact=True)
                 dirty = False
             if not jobs:
@@ -789,6 +833,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                     st.update(status="pending", owner_pid=None, owner_start=None, owner_boot=None)
             if entry["status"] != "zero_responsive":
                 entry["status"] = derive_status(entry["stages"])
+        state["measure"] = meas.close(records=shards)
         campaign._write_json(path, state, compact=True)
     if skipped_failed:
         names = "; ".join(f"{f['stage']} of shard {f['shard']}" for f in skipped_failed)

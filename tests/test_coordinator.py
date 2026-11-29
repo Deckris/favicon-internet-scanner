@@ -14,6 +14,20 @@ from tests.test_scale import _cfg
 posix = pytest.mark.skipif(not coordinator.available(), reason="needs POSIX file locks")
 
 
+@pytest.fixture(autouse=True)
+def fake_roots(tmp_path, monkeypatch):
+    """The coordinator reads the fake workers' pids from /proc and /sys unless it is given other roots: give it empty ones."""
+    real = coordinator.run_decoupled
+    (tmp_path / "fake_proc").mkdir()
+    (tmp_path / "fake_sys").mkdir()
+
+    def run_decoupled(cfg, **kw):
+        kw.setdefault("proc_root", tmp_path / "fake_proc")
+        kw.setdefault("sys_root", tmp_path / "fake_sys")
+        return real(cfg, **kw)
+    monkeypatch.setattr(coordinator, "run_decoupled", run_decoupled)
+
+
 def make_cfg(tmp_path, shards=3):
     return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}))
 

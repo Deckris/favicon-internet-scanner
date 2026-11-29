@@ -4,7 +4,7 @@ import json
 from datetime import UTC, datetime
 
 from scanner.internet import campaign, coordinator, resume, status
-from tests.test_coordinator import Cluster, _write_store, _zmap_done_entry, make_cfg, run, seed_state, state_of
+from tests.test_coordinator import Cluster, fake_roots, _write_store, _zmap_done_entry, make_cfg, run, seed_state, state_of  # noqa: F401
 from tests.test_limiter_outage_policy import WallClock, drive, with_socket
 
 

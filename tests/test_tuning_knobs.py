@@ -4,7 +4,7 @@ import json
 import pytest
 
 from scanner.internet import campaign, pipeline
-from scanner.internet.config import (HOST_DERIVED_KEYS, TUNING_DEFAULTS, ConfigError, config_checksum, load_config,
+from scanner.internet.config import (HOST_DERIVED_KEYS, MEASURE_DEFAULTS, TUNING_DEFAULTS, ConfigError, config_checksum, load_config,
                                      shared_config_checksum)
 from tests.helpers import FakeFetcher, write_config
 from tests.test_config import _rewrite
@@ -38,7 +38,8 @@ def test_the_knobs_are_left_out_of_the_checksum_wherever_they_are_set():
     with_knobs = {**EXISTING, "operations": {**EXISTING["operations"], **CHANGED}}
     assert config_checksum(with_knobs) == EXISTING_CHECKSUM
     assert shared_config_checksum(with_knobs) == EXISTING_SHARED_CHECKSUM
-    assert set(CHANGED) == set(TUNING_DEFAULTS) == set(HOST_DERIVED_KEYS["operations"]) - {"stall_minutes"}
+    assert set(CHANGED) == set(TUNING_DEFAULTS)
+    assert set(HOST_DERIVED_KEYS["operations"]) - {"stall_minutes"} == set(TUNING_DEFAULTS) | set(MEASURE_DEFAULTS)
 
 
 @pytest.mark.parametrize("key", ["min_free_gb_between_shards", "min_free_mib", "egress_check_seconds"])
@@ -91,3 +92,33 @@ def test_each_shard_manifest_lists_the_values_in_force(tmp_path):
         cfg = load_config(_rewrite(out, lambda d: d["operations"].update(operations)))
         run_dir = pipeline.run(cfg, run_id="r", executor=tools(), fetcher=FakeFetcher(), skip_preflight=True, offline_preflight=True)
         assert json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))["tuning"] == expected
+
+
+SWITCHED = {key: not default for key, default in MEASURE_DEFAULTS.items()}
+
+
+def test_the_stream_switches_are_left_out_of_the_checksum():
+    with_switches = {**EXISTING, "operations": {**EXISTING["operations"], **SWITCHED}}
+    assert config_checksum(with_switches) == EXISTING_CHECKSUM
+    assert shared_config_checksum(with_switches) == EXISTING_SHARED_CHECKSUM
+
+
+def test_stream_switches_default_on_without_entering_the_stored_config_or_the_manifest_tuning(tmp_path):
+    cfg = load_config(write_config(tmp_path))
+    assert vars(cfg.measure) == MEASURE_DEFAULTS and all(MEASURE_DEFAULTS.values())
+    assert not set(MEASURE_DEFAULTS) & set(cfg.raw["operations"])
+    assert not set(MEASURE_DEFAULTS) & set(vars(cfg.tuning))
+
+
+def test_changed_stream_switches_keep_the_checksum_and_take_effect(tmp_path):
+    base = load_config(write_config(tmp_path))
+    cfg = load_config(_rewrite(tmp_path, lambda d: d["operations"].update(SWITCHED)))
+    assert cfg.checksum == base.checksum
+    assert vars(cfg.measure) == SWITCHED
+
+
+@pytest.mark.parametrize("key", sorted(MEASURE_DEFAULTS))
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_a_bad_stream_switch_is_refused(tmp_path, key, value):
+    with pytest.raises(ConfigError, match=key):
+        load_config(_rewrite(tmp_path, lambda d: d["operations"].update({key: value})))
