@@ -25,7 +25,7 @@ OTHER_EGRESS = "203.0.113.9"
 @pytest.fixture(autouse=True)
 def direct_state_writes(monkeypatch):
     """Write state files in one step: the write-then-rename of the real helper doubles the file operations of every tick."""
-    def write(path, data):
+    def write(path, data, compact=False):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2, sort_keys=True, default=str), encoding="utf-8")
     monkeypatch.setattr(campaign, "_write_json", write)

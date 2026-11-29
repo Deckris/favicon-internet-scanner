@@ -41,10 +41,12 @@ def campaign_dir(cfg: Any) -> Path:
     return Path(cfg.output_dir) / f"campaign-{cfg.checksum[:12]}"
 
 
-def _write_json(path: Path, data: Any) -> None:
+def _write_json(path: Path, data: Any, compact: bool = False) -> None:
+    """Write ``data`` as JSON with sorted keys, indented, or on one line with no spaces when ``compact``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True, default=str), encoding="utf-8")
+    text = json.dumps(data, sort_keys=True, default=str, separators=(",", ":")) if compact else json.dumps(data, indent=2, sort_keys=True, default=str)
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)                                  # never leave a half-written state file behind
 
 
@@ -295,7 +297,7 @@ def archive_finished(cfg: Any, state: dict[str, Any], archive: ArchivePolicy, lo
             log(f"[campaign] could not export shard {int(key) + 1}/{cfg.shards}: {type(exc).__name__}: {exc}")
             continue
         entry.update(archived_to=result["destination"], archived_at=datetime.now(UTC).isoformat(), source_removed=bool(result["removed_source"]))
-        _write_json(campaign_dir(cfg) / "campaign.json", state)
+        _write_json(campaign_dir(cfg) / "campaign.json", state, compact=True)
 
 
 def record_archived(cfg: Any, run_dir: Path, result: dict[str, Any]) -> bool:
@@ -307,7 +309,7 @@ def record_archived(cfg: Any, run_dir: Path, result: dict[str, Any]) -> bool:
             if entry.get("run_dir") and Path(entry["run_dir"]).resolve() == Path(run_dir).resolve():
                 entry.update(archived_to=result["destination"], archived_at=datetime.now(UTC).isoformat(),
                              source_removed=bool(result["removed_source"]))
-                _write_json(campaign_dir(cfg) / "campaign.json", state)
+                _write_json(campaign_dir(cfg) / "campaign.json", state, compact=True)
                 return True
         return False
     finally:
@@ -322,7 +324,7 @@ def record_finished_shard(cfg: Any, run_dir: Path) -> bool:
         for key, entry in state["shard_states"].items():
             if entry.get("run_id") == Path(run_dir).name and entry.get("status") == "network_done":
                 record_finished(entry, int(key), Path(run_dir))
-                _write_json(campaign_dir(cfg) / "campaign.json", state)
+                _write_json(campaign_dir(cfg) / "campaign.json", state, compact=True)
                 return True
         return False
     finally:
@@ -475,7 +477,7 @@ def begin_shard(cfg: Any, state: dict[str, Any], i: int, log: Callable[[str], No
     run_id = _run_id(cfg, i, entry["attempts"])
     discard_stale_work(cfg, i, entry["attempts"], log, keep=resume_source(cfg, i, run_id) if resume else None)
     entry["run_id"] = run_id
-    _write_json(path, state)
+    _write_json(path, state, compact=True)
     log(f"[campaign] shard {i + 1}/{cfg.shards} (attempt {entry['attempts']}) -> {run_id}")
     return "run", run_id
 
@@ -513,7 +515,7 @@ def end_campaign(cfg: Any, state: dict[str, Any], run_dirs: dict[int, Path], sto
                  span: range | None = None) -> dict[str, Any]:
     span = range(cfg.shards) if span is None else span
     path = campaign_dir(cfg) / "campaign.json"
-    _write_json(path, state)
+    _write_json(path, state, compact=True)
     _finish(cfg, state, run_dirs, span)
     done = sum(1 for i in span if state["shard_states"].get(str(i), {}).get("status") == "complete")
     network = sum(1 for i in span if state["shard_states"].get(str(i), {}).get("status") == "network_done")
@@ -559,7 +561,7 @@ def _run_campaign(cfg: Any, run_fn: Callable[..., Path], log: Callable[[str], No
         stopped = record_finished(entry, i, run_dir)
         if entry["status"] == "complete":
             prune_finished(cfg, entry, i, log)
-            _write_json(path, state)
+            _write_json(path, state, compact=True)
         if stopped:
             break
     return end_campaign(cfg, state, run_dirs, stopped, span)

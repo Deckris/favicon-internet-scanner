@@ -287,7 +287,7 @@ def run_overlapped(cfg: Any, *, log: Callable[[str], None] = print, config_path:
                             if not (phases / f"{other.run_id}.a-done").exists():
                                 with contextlib.suppress(OSError):
                                     other.stop()
-                campaign._write_json(cdir / "campaign.json", state)
+                campaign._write_json(cdir / "campaign.json", state, compact=True)
             switch = Path(cfg.kill_switch_file).exists()
             if switch and inflight and not kill_sent:
                 kill_sent = True

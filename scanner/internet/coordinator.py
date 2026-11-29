@@ -76,13 +76,18 @@ LIMITER_PROBE_ALERT = 600.0     # a probe that has failed this long with nothing
 LOCK_NAME = "zmap.lock"
 LOCK_ENV = "SCANNER_ZMAP_LOCK"
 RUN_DIR = Path("/run/scanner")
-HEARTBEAT_SECONDS = 30.0
+HEARTBEAT_SECONDS = 60.0              # stage heartbeats and the periodic write of campaign.json; events write at once
 EGRESS_UNKNOWN_LIMIT = 3        # consecutive failed egress lookups tolerated before a sweep start is given up on
 STOP_GRACE_SECONDS = 120.0
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _stamped_print(text: str) -> None:
+    """Default coordinator log: one line with an ISO UTC time in front, flushed at once."""
+    print(f"{datetime.now(UTC).isoformat(timespec='seconds')} {text}", flush=True)
 
 
 def available() -> bool:
@@ -393,7 +398,7 @@ class _Job:
         self.shard, self.stage, self.proc, self.started = shard, stage, proc, time.monotonic()
 
 
-def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, log: Callable[[str], None] = print,
+def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, log: Callable[[str], None] = _stamped_print,
                   network_workers: int = DEFAULT_NETWORK_WORKERS, favicon_workers: int = DEFAULT_FAVICON_WORKERS,
                   shards_from: int = 0, shards_to: int | None = None, archive: Any = None,
                   spawn: Callable[[list[str], tuple[int, ...]], Any] | None = None, tick: float = 1.0,
@@ -471,7 +476,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 st.update(status="pending", owner_pid=None)
                 log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: worker is gone, continuing in place (attempt {st['attempts'] + 1})")
         entry["status"] = derive_status(entry["stages"])
-    campaign._write_json(path, state)
+    campaign._write_json(path, state, compact=True)
 
     jobs: dict[tuple[int, str], _Job] = {}
     stopping: dict[str, Any] | None = None        # hard stop: children are asked to end, nothing starts
@@ -480,6 +485,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     last_beat = time.monotonic()
     stop_asked = 0.0
     dirty = False
+    swept_ok: set[int] = set()                     # shards whose fact store was found complete while their network stage waits
 
     def note(key: str, text: str) -> None:
         if key not in notes:
@@ -518,6 +524,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                   **(process_identity(pid) or {"owner_start": None, "owner_boot": None}))
         entry["status"] = derive_status(entry["stages"])
         jobs[(i, name)] = _Job(i, name, proc)
+        swept_ok.discard(i)
         dirty = True
         log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} started (attempt {st['attempts'] + 1}, pid {st['owner_pid']})")
 
@@ -629,6 +636,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         entry = shards[i]
         zst, nst = entry["stages"]["zmap"], entry["stages"]["network"]
         dirty = True
+        swept_ok.discard(i)
         zst["resweeps"] = zst.get("resweeps", 0) + 1
         if zst["resweeps"] > max_attempts:
             zst.update(status="failed", stop_reason="crashed", error=f"sweep results lost again after {max_attempts} repeated sweeps: {why}"[:500])
@@ -642,11 +650,18 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         log(f"[coordinator] shard {i + 1}/{cfg.shards} zmap: {why}; sweeping the missing units again ({zst['resweeps']}/{max_attempts})")
 
     def sweeps_lost(i: int) -> bool:
-        """True when the fact store of shard ``i`` exists but lacks finished sweep units of the configured ports."""
+        """True when the fact store of shard ``i`` exists but lacks finished sweep units of the configured ports.
+
+        A complete store is not opened again while the stage waits; starting the stage or re-sweeping clears that."""
+        if i in swept_ok:
+            return False
         run_dir = Path(shards[i]["run_dir"])
         if not (run_dir / "work" / "facts.sqlite").is_file():
             return False                       # no store at all: the network worker reports it with EXIT_ZMAP_MISSING
-        return bool(resume_mod.missing_zmap_ports(run_dir, replace(cfg, shard=i)))
+        lost = bool(resume_mod.missing_zmap_ports(run_dir, replace(cfg, shard=i)))
+        if not lost:
+            swept_ok.add(i)
+        return lost
 
     def _stop_for(i: int, name: str, reason: str, detail: str) -> None:
         nonlocal halted
@@ -738,7 +753,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                                 if isinstance(lock_fd, int):
                                     os.close(lock_fd)          # a started worker (and ZMap) holds the lock from here on
             if dirty:
-                campaign._write_json(path, state)
+                campaign._write_json(path, state, compact=True)
                 dirty = False
             if not jobs:
                 if stopping is not None or halted is not None:
@@ -774,7 +789,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                     st.update(status="pending", owner_pid=None, owner_start=None, owner_boot=None)
             if entry["status"] != "zero_responsive":
                 entry["status"] = derive_status(entry["stages"])
-        campaign._write_json(path, state)
+        campaign._write_json(path, state, compact=True)
     if skipped_failed:
         names = "; ".join(f"{f['stage']} of shard {f['shard']}" for f in skipped_failed)
         log(f"[coordinator] {len(skipped_failed)} stage(s) failed and were skipped: {names}; --retry-failed gives them fresh attempts")
