@@ -15,7 +15,7 @@ import pytest
 from scanner.internet import campaign, coordinator, watchdog
 from scanner.internet import config as config_mod
 from scanner.internet.config import (MEMORY_DEFAULTS, ConfigError, config_checksum, load_config, shared_config_checksum)
-from tests.helpers import write_config
+from tests.helpers import unwrap_death, write_config
 from tests.test_config import _rewrite
 from tests.test_coordinator import make_cfg, fake_roots, state_of    # noqa: F401  (fake_roots is a fixture)
 from tests.test_space_gate import FLOOR, GIB, Clock, decisions, entry_in, gate, world    # noqa: F401  (world is a fixture)
@@ -80,14 +80,16 @@ def test_zero_switches_each_part_off(tmp_path):
 def test_a_favicon_stage_gets_the_cache_setting_and_nothing_else_by_default(tmp_path):
     cfg = make_cfg(tmp_path)
     fav = coordinator.stage_command(cfg, tmp_path / "c.yaml", "favicon", 1, tmp_path / "run", "tok")
-    assert fav[:3] == ["env", "SCANNER_STORE_CACHE_MIB=512", sys.executable] and fav[3:6] == ["-m", "scanner.internet", "stage-worker"]
+    assert fav[:2] == ["env", "SCANNER_STORE_CACHE_MIB=512"] and unwrap_death(fav)[:4] == [sys.executable, "-m", "scanner.internet", "stage-worker"]
     for stage in ("zmap", "network"):
-        assert coordinator.stage_command(cfg, tmp_path / "c.yaml", stage, 1, tmp_path / "run", "tok")[0] == sys.executable
+        cmd = coordinator.stage_command(cfg, tmp_path / "c.yaml", stage, 1, tmp_path / "run", "tok")
+        assert "env" not in cmd[:1] and unwrap_death(cmd)[0] == sys.executable
 
 
 def test_cache_zero_leaves_the_environment_alone(tmp_path):
     cfg = load_config(_cfg_with(tmp_path, store_cache_mib=0))
-    assert coordinator.stage_command(cfg, tmp_path / "c.yaml", "favicon", 1, tmp_path / "run", "tok")[0] == sys.executable
+    cmd = coordinator.stage_command(cfg, tmp_path / "c.yaml", "favicon", 1, tmp_path / "run", "tok")
+    assert "env" not in cmd and unwrap_death(cmd)[0] == sys.executable
 
 
 def _cfg_with(tmp_path, **ops):
@@ -100,10 +102,11 @@ def test_the_prefix_goes_first_and_only_on_its_own_kind(tmp_path):
     fav = coordinator.stage_command(cfg, tmp_path / "c.yaml", "favicon", 1, tmp_path / "run", "tok", extra_args=("--x",))
     assert fav[:len(PREFIX)] == PREFIX and fav[len(PREFIX):len(PREFIX) + 2] == ["env", "SCANNER_STORE_CACHE_MIB=512"] and fav[-1] == "--x"
     net = coordinator.stage_command(cfg, tmp_path / "c.yaml", "network", 1, tmp_path / "run", "tok")
-    assert net[:3] == ["nice", "-n", "5"] and net[3] == sys.executable and "env" not in net[:3]
+    assert net[:3] == ["nice", "-n", "5"] and "env" not in net[:4] and unwrap_death(net)[0] == sys.executable
     zmap = coordinator.stage_command(cfg, tmp_path / "c.yaml", "zmap", 1, tmp_path / "run", "tok", 9)
-    assert zmap[0] == sys.executable and zmap[zmap.index("--zmap-lock-fd") + 1] == "9"
-    assert coordinator.archive_command(tmp_path / "r", tmp_path / "d", tmp_path / "res", tmp_path / "ctl", 12.0, True)[0] == sys.executable
+    assert zmap[0] not in ("nice", "env") and zmap[zmap.index("--zmap-lock-fd") + 1] == "9"
+    archive = coordinator.archive_command(tmp_path / "r", tmp_path / "d", tmp_path / "res", tmp_path / "ctl", 12.0, True)
+    assert archive[0] not in ("nice", "env") and unwrap_death(archive)[0] == sys.executable
 
 
 def test_the_worker_command_is_wrapped_in_launcher_argv_only(world):
@@ -120,9 +123,9 @@ def test_the_worker_command_is_wrapped_in_launcher_argv_only(world):
     workers = {c[c.index("--stage") + 1]: c for c in spawned if "stage-worker" in c}
     assert set(workers) == {"zmap", "network", "favicon"}
     assert workers["favicon"][:len(PREFIX)] == PREFIX and workers["favicon"][len(PREFIX):len(PREFIX) + 2] == ["env", "SCANNER_STORE_CACHE_MIB=512"]
-    assert workers["network"][:2] == ["nice", sys.executable] and workers["zmap"][0] == sys.executable
+    assert workers["network"][0] == "nice" and workers["zmap"][0] not in ("nice", "env")
     archive = [c for c in spawned if "archive-worker" in c]
-    assert archive and all(c[0] == sys.executable for c in archive)
+    assert archive and all(c[0] not in ("nice", "env") and "SCANNER_STORE_CACHE_MIB=512" not in c for c in archive)
 
 
 # ------------------------------------------------------------------ the RAM window
@@ -647,4 +650,5 @@ def test_an_empty_prefix_and_no_cache_setting_give_exactly_the_plain_command(tmp
     config_path, run_dir = tmp_path / "c.yaml", tmp_path / "run"
     expected = [sys.executable, "-m", "scanner.internet", "stage-worker", "--config", str(config_path), "--stage", stage, "--shard", "1",
                 "--run-dir", str(run_dir), "--parent-pid", str(os.getpid()), "--skip-pilot-check", "--confirm", "tok", "--extra"]
-    assert coordinator.stage_command(cfg, config_path, stage, 1, run_dir, "tok", extra_args=("--extra",)) == expected
+    got = coordinator.stage_command(cfg, config_path, stage, 1, run_dir, "tok", extra_args=("--extra",))
+    assert unwrap_death(got) == expected and got[len(got) - len(expected):] == expected          # only the parent-death wrapper is in front

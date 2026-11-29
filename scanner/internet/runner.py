@@ -12,10 +12,14 @@ Replaces a bare ``subprocess.run`` so that:
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
+import queue
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -45,13 +49,149 @@ def zgrab_batch_stats(statuses: Iterable[str]) -> dict[str, int]:
     return out
 
 
-def _die_with_parent() -> None:
-    """Linux: ask the kernel to SIGKILL this child when the parent dies (PR_SET_PDEATHSIG)."""
-    try:
-        import ctypes
-        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)
-    except Exception:
-        pass
+# ------------------------------------------------------------------ parent death
+#
+# A tool or worker must not outlive the process that started it. On Linux the kernel does this with PR_SET_PDEATHSIG, which a child
+# arms for itself. It is armed *after* the child's exec, by a small program in front of the real command, and not by Python code run
+# between fork and exec: such code runs in a multi-threaded parent and forces the slow fork path. The mechanisms, in order:
+#
+#   setpriv  ``setpriv --pdeathsig SIG sh -c GUARD <parent pid> <command>``. setpriv arms the signal, the shell checks that the parent
+#            is still the process that spawned it (the signal only covers a parent that dies after it is armed) and execs the command.
+#   stub     the same two steps in a few lines of Python, when setpriv is missing or does not support --pdeathsig.
+#   none     platforms without prctl (not Linux): the command runs as it is.
+#
+# All of them end in an exec, so the pid ``Popen`` returns is the command's own pid and the session and process group are unchanged.
+# The kernel sends the signal when the *thread* that forked the child exits, not when the process does, so ``spawn`` forks every such
+# child from one long-lived thread of the process.
+
+_GUARD = '[ "$PPID" = "$0" ] || exit 70; exec "$@"'
+_STUB = ("import ctypes, os, signal, sys\n"
+         "sig, ppid = getattr(signal, 'SIG' + sys.argv[1]), int(sys.argv[2])\n"
+         "try:\n"
+         "    ctypes.CDLL(None, use_errno=True).prctl(1, int(sig), 0, 0, 0)\n"
+         "except Exception:\n"
+         "    pass\n"
+         "if os.getppid() != ppid:\n"
+         "    sys.exit(70)\n"
+         "os.execvp(sys.argv[3], sys.argv[3:])\n")
+PARENT_DEATH_SIGNALS = ("KILL", "TERM")
+_log = logging.getLogger("scanner.internet.runner")
+
+
+class ParentDeath:
+    """The mechanism in use: ``kind`` is ``setpriv``, ``stub`` or ``none``; ``setpriv`` and ``sh`` are the program paths for ``setpriv``."""
+
+    def __init__(self, kind: str, setpriv: str | None = None, sh: str | None = None, reason: str | None = None) -> None:
+        self.kind, self.setpriv, self.sh, self.reason = kind, setpriv, sh, reason
+
+    def __repr__(self) -> str:
+        return f"ParentDeath({self.kind!r})"
+
+    def describe(self) -> str:
+        return {"setpriv": f"setpriv --pdeathsig ({self.setpriv})",
+                "stub": "python stub (setpriv missing or without --pdeathsig)",
+                "none": f"none ({self.reason or 'platform has no PR_SET_PDEATHSIG'})"}[self.kind]
+
+
+def detect_parent_death(which: Callable[[str], str | None] = shutil.which, run: Callable[..., Any] = subprocess.run,
+                        platform: str = sys.platform) -> ParentDeath:
+    """Choose the mechanism once. ``setpriv`` is used only if the whole chain works: a probe runs it with the same shell guard."""
+    if not platform.startswith("linux"):
+        return ParentDeath("none")
+    setpriv, sh = which("setpriv"), which("sh")
+    if setpriv and sh:
+        try:
+            done = run([setpriv, "--pdeathsig", "KILL", sh, "-c", _GUARD, str(os.getpid()), "true"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            if done.returncode == 0:
+                return ParentDeath("setpriv", setpriv, sh)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return ParentDeath("stub")
+
+
+_mechanism: ParentDeath | None = None
+_mechanism_lock = threading.Lock()
+
+
+def parent_death() -> ParentDeath:
+    """The mechanism of this process, detected on first use and kept; one log line says which."""
+    global _mechanism
+    with _mechanism_lock:
+        if _mechanism is None:
+            _mechanism = detect_parent_death()
+            _log.info("parent death: %s", _mechanism.describe())
+        return _mechanism
+
+
+def mechanism_for(cfg: Any) -> ParentDeath:
+    """The mechanism a launch under ``cfg`` uses: none when ``operations.parent_death`` is ``off``, otherwise the detected one."""
+    if getattr(getattr(cfg, "memory_knobs", None), "parent_death", "auto") == "off":
+        return ParentDeath("none", reason="operations.parent_death is off")
+    return parent_death()
+
+
+def parent_death_argv(argv: list[str], sig: str = "KILL", ppid: int | None = None, mechanism: ParentDeath | None = None) -> list[str]:
+    """``argv`` behind the parent-death wrapper. ``ppid`` is the pid of the process that will start it (default: this process), which
+    is the pid the command sees as its parent if nothing in front of the wrapper forks."""
+    if sig not in PARENT_DEATH_SIGNALS:
+        raise ValueError(f"unsupported signal {sig!r}")
+    m = mechanism or parent_death()
+    ppid = os.getpid() if ppid is None else ppid
+    if m.kind == "setpriv":
+        return [m.setpriv, "--pdeathsig", sig, m.sh, "-c", _GUARD, str(ppid), *argv]
+    if m.kind == "stub":
+        return [sys.executable, "-c", _STUB, sig, str(ppid), *argv]
+    return list(argv)
+
+
+class _Spawner:
+    """One daemon thread per process that runs every ``Popen`` of a child that must die with its parent.
+
+    PR_SET_PDEATHSIG follows the forking thread: a child whose forking thread has exited gets the signal at once. The pool threads
+    that run the tools end when their work is done, so they cannot be the forking thread. This thread lives as long as the process."""
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self.thread = threading.Thread(target=self._loop, name="spawner", daemon=True)
+        self.thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            fn, box, done = self.jobs.get()
+            try:
+                box.append((True, fn()))
+            except BaseException as exc:         # handed back to the caller; the thread must not end
+                box.append((False, exc))
+            done.set()
+
+    def run(self, fn: Callable[[], Any]) -> Any:
+        box: list[tuple[bool, Any]] = []
+        done = threading.Event()
+        self.jobs.put((fn, box, done))
+        done.wait()
+        ok, value = box[0]
+        if not ok:
+            raise value
+        return value
+
+
+_spawner: _Spawner | None = None
+_spawner_lock = threading.Lock()
+
+
+def spawn(argv: list[str], *, mechanism: ParentDeath | None = None, **kw: Any) -> subprocess.Popen:
+    """``subprocess.Popen(argv, **kw)`` from the long-lived thread of this process when a death signal is in use (a forked process
+    starts its own thread). ``mechanism`` is the one the argv was wrapped for (default: the detected one)."""
+    global _spawner
+    if (mechanism or parent_death()).kind == "none":
+        return subprocess.Popen(argv, **kw)
+    with _spawner_lock:
+        if _spawner is None or _spawner.pid != os.getpid() or not _spawner.thread.is_alive():
+            _spawner = _Spawner()
+        sp = _spawner
+    return sp.run(lambda: subprocess.Popen(argv, **kw))
 
 
 def _pump(src: Any, sink: list[str]) -> None:
@@ -258,6 +398,10 @@ class ManagedExecutor:
             # A stop condition (kill file, changed IP, expiry) may have tripped between two batches of one stage:
             # do not start another tool just to have it killed a second later.
             return subprocess.CompletedProcess(argv, -15, "", "scanner: stopped before start")
+        mech = mechanism_for(self.cfg)
+        if mech.kind != "none" and shutil.which(argv[0]) is None:
+            # behind the wrapper a missing tool would be an exit status of the wrapper, not the error Popen raises
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
         limit = timeout or self.timeout_for(tool, command, input)
         with self._seq_lock:
             self._seq += 1
@@ -275,11 +419,11 @@ class ManagedExecutor:
                                     "errors": "replace"}
         if os.name == "posix":
             popen_kw["start_new_session"] = True
-            popen_kw["preexec_fn"] = _die_with_parent       # if this process is SIGKILLed or WSL stops, the tool must not keep sending
             fds = tuple(pass_fds) + (tuple(sorted(_INHERITED_FDS)) if tool in self.INHERIT_FOR else ())
             if fds:
                 popen_kw["pass_fds"] = fds       # a held lock stays held until the tool is gone, even if this process is killed outright
-        proc = subprocess.Popen(argv, **popen_kw)
+        # if this process is SIGKILLed or WSL stops, the tool must not keep sending
+        proc = spawn(parent_death_argv(argv, "KILL", mechanism=mech), mechanism=mech, **popen_kw)
         started = time.monotonic()
         reason = None
         out_sink: list[str] = []

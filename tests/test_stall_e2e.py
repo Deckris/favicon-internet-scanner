@@ -20,7 +20,7 @@ from scanner.internet import __main__ as cli
 from scanner.internet import coordinator, fastjobs, pipeline, supervisor
 from scanner.internet.config import load_config
 from scanner.internet.shardstore import ShardStore
-from tests.helpers import FakeFetcher
+from tests.helpers import FakeFetcher, unwrap_death
 from tests.test_coordinator import Cluster, _worker_args, state_of
 from tests.test_pipeline import tools
 from tests.test_resume import real_calls, tables
@@ -681,7 +681,7 @@ class RealWorkers(StallCluster):
     def outcome(self, proc):
         if proc.shard not in self.real:
             return super().outcome(proc)
-        argv = proc.cmd[3:]
+        argv = unwrap_death(proc.cmd)[3:]
         if "--zmap-lock-fd" in argv:
             at = argv.index("--zmap-lock-fd")
             del argv[at:at + 2]

@@ -108,6 +108,7 @@ from scanner.internet import measure as measure_mod
 from scanner.internet import outputs
 from scanner.internet import preflight as pre
 from scanner.internet import resume as resume_mod
+from scanner.internet import runner
 from scanner.internet import watchdog as watchdog_mod
 from scanner.internet.config import ARCHIVE_ALERT_FAILURES, ARCHIVE_RETRY_SECONDS
 
@@ -329,14 +330,21 @@ def launcher_argv(cfg: Any, stage: str, cmd: list[str]) -> list[str]:
     This is the one place where a stage's argv is wrapped. ``operations.launcher_prefix_<stage>`` (network, favicon) goes first; then
     ``env SCANNER_STORE_CACHE_MIB=<n>`` for a favicon stage when ``operations.store_cache_mib`` is above 0. Both are plain argv words that end in
     an exec of the worker, so the pid the coordinator holds stays the worker's own (a launcher that does not exec, such as a service
-    that runs the worker elsewhere, is not supported). A ZMap sweep and the archive process are never wrapped."""
+    that runs the worker elsewhere, is not supported). A ZMap sweep and the archive process are never wrapped by the prefix or the cache setting.
+
+    The parent-death wrapper (``runner.parent_death_argv``, signal TERM) is the innermost layer, directly in front of the worker, for
+    every stage: prefix, then ``env``, then ``setpriv ... sh -c <guard> <coordinator pid>`` (or the Python stub), then the worker. It
+    sits after the prefix so that it arms the signal on the process that really becomes the worker (a scope or priority prefix
+    that execs keeps the pid and the parent), and its guard compares the parent pid with this process's pid, so a prefix that forks
+    makes the launch fail loudly with exit code 70 instead of leaving a worker without protection."""
     knobs = getattr(cfg, "memory_knobs", None)
+    guarded = runner.parent_death_argv(cmd, "TERM", mechanism=runner.mechanism_for(cfg))
     if knobs is None or stage not in ("network", "favicon"):
-        return cmd
+        return guarded
     prefix = list(getattr(knobs, f"launcher_prefix_{stage}", ()) or ())
     cache = int(getattr(knobs, "store_cache_mib", 0) or 0)
     env = ["env", f"SCANNER_STORE_CACHE_MIB={cache}"] if stage == "favicon" and cache > 0 else []
-    return [*prefix, *env, *cmd]
+    return [*prefix, *env, *guarded]
 
 
 def record_log_signature(run_dir: Path) -> tuple[int, int] | None:
@@ -349,10 +357,11 @@ def record_log_signature(run_dir: Path) -> tuple[int, int] | None:
 
 
 def archive_command(run_dir: Path, dest: Path, result: Path, control: Path, rate_mb_per_s: float, remove_source: bool,
-                    require_compaction: bool = False) -> list[str]:
+                    require_compaction: bool = False, cfg: Any = None) -> list[str]:
     cmd = [sys.executable, "-m", "scanner.internet", "archive-worker", str(run_dir), str(dest), "--result", str(result),
            "--control", str(control), "--rate-mb-s", repr(float(rate_mb_per_s)), "--parent-pid", str(os.getpid())]
-    return cmd + (["--remove-source"] if remove_source else []) + (["--require-compaction"] if require_compaction else [])
+    cmd += (["--remove-source"] if remove_source else []) + (["--require-compaction"] if require_compaction else [])
+    return runner.parent_death_argv(cmd, "TERM", mechanism=runner.mechanism_for(cfg))
 
 
 def _spawn_process(cmd: list[str], pass_fds: tuple[int, ...]) -> subprocess.Popen:
@@ -361,10 +370,7 @@ def _spawn_process(cmd: list[str], pass_fds: tuple[int, ...]) -> subprocess.Pope
         kw["pass_fds"] = pass_fds
     if os.name == "posix":
         kw["start_new_session"] = True                      # its own group, so an escalation reaches the worker and what it started
-    if sys.platform.startswith("linux"):
-        from scanner.internet.supervisor import _spawn_child
-        kw["preexec_fn"] = _spawn_child
-    return subprocess.Popen(cmd, **kw)
+    return runner.spawn(cmd, mechanism=runner.mechanism_for(None), **kw)                          # cmd already starts with the parent-death wrapper (launcher_argv, archive_command)
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -571,6 +577,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     cdir.mkdir(parents=True, exist_ok=True)
     path = cdir / "campaign.json"
     state = campaign.load_state(cfg)
+    log(f"[coordinator] parent death: {runner.mechanism_for(cfg).describe()}")
     if limiter_socket_of(cfg) and (problem := limiter_budget_problem(cfg)):
         log(f"[coordinator] WARNING: {problem}")
     state["decoupled"] = {"network_workers": n_workers, "favicon_workers": f_workers, "max_attempts": max_attempts}
@@ -1114,7 +1121,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         write_control(archive_mode())
         entry = state["shard_states"][str(key)]
         proc = spawn(archive_command(Path(entry["run_dir"]), archive.dest, result, control, archive_rate, archive.remove_source,
-                                          bool(getattr(cfg, "compact_outputs", False))), ())
+                                          bool(getattr(cfg, "compact_outputs", False)), cfg), ())
         pid = getattr(proc, "pid", None)
         campaign._write_json(worker, {"owner_pid": pid, "shard": key, "run_dir": entry["run_dir"], "started_at": _now(),
                                       **(process_identity(pid) or {"owner_start": None, "owner_boot": None})}, compact=True)

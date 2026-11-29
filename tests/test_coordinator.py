@@ -3,6 +3,7 @@ import json
 import os
 import re
 import signal
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from scanner.internet import __main__ as cli
 from scanner.internet import campaign, coordinator, pipeline
 from scanner.internet.config import ConfigError, load_config
+from tests.helpers import unwrap_death
 from tests.test_scale import _cfg
 
 posix = pytest.mark.skipif(not coordinator.available(), reason="needs POSIX file locks")
@@ -74,6 +76,7 @@ class FakeArchive:
         cluster.archive_spawn = self.spawn
 
     def spawn(self, cmd, pass_fds):
+        cmd = unwrap_death(cmd)
         assert pass_fds == () and cmd[3] == "archive-worker"
         assert not [p for p in self.procs if p.rc is None], "two archive processes at once"
         self.next_pid += 1
@@ -148,6 +151,7 @@ class Cluster:
         return self.durations.get((stage, shard), {"zmap": 3, "network": 4, "favicon": 2}[stage])
 
     def spawn(self, cmd, pass_fds):
+        cmd = unwrap_death(cmd)
         if "archive-worker" in cmd:
             assert self.archive_spawn is not None, "an archive worker was started without a fake for it"
             return self.archive_spawn(cmd, pass_fds)
@@ -455,7 +459,8 @@ def test_lock_survives_in_a_child_after_the_coordinator_closes_its_descriptor(tm
 def test_stage_command_shape(tmp_path):
     cfg = make_cfg(tmp_path)
     cmd = coordinator.stage_command(cfg, tmp_path / "c.yaml", "zmap", 2, tmp_path / "run", "tok", 9)
-    assert cmd[1:4] == ["-m", "scanner.internet", "stage-worker"]
+    at = cmd.index("-m")                                    # the parent-death wrapper, when there is one, comes before the worker
+    assert cmd[at - 1] == sys.executable and cmd[at:at + 3] == ["-m", "scanner.internet", "stage-worker"]
     assert cmd[cmd.index("--stage") + 1] == "zmap" and cmd[cmd.index("--zmap-lock-fd") + 1] == "9" and "--confirm" in cmd and "--skip-pilot-check" in cmd
     assert "--zmap-lock-fd" not in coordinator.stage_command(cfg, tmp_path / "c.yaml", "network", 2, tmp_path / "run", "tok")
 

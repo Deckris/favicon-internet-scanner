@@ -122,13 +122,6 @@ def _die_with_parent(expected_ppid: int | None = None) -> bool:
     return expected_ppid is None or os.getppid() == expected_ppid
 
 
-def _spawn_child() -> None:
-    """Runs in the forked child before exec, so the death signal is armed before any of our modules is imported."""
-    with contextlib.suppress(Exception):
-        import ctypes
-        ctypes.CDLL(None).prctl(1, int(signal.SIGTERM), 0, 0, 0)
-
-
 def child_main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scanner.internet.supervisor")
     ap.add_argument("--child", action="store_true", required=True)
@@ -267,7 +260,7 @@ def run_overlapped(cfg: Any, *, log: Callable[[str], None] = print, config_path:
         for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
             if sig is not None:
                 previous[sig] = signal.signal(sig, on_signal)
-    spawn_kw: dict[str, Any] = {"preexec_fn": _spawn_child} if sys.platform.startswith("linux") else {}
+    mech = runner.mechanism_for(cfg)
     next_shard = span.start
     try:
         while True:
@@ -310,7 +303,7 @@ def run_overlapped(cfg: Any, *, log: Callable[[str], None] = print, config_path:
                 if action == "disk":
                     halted = {"shard": i, "reason": "disk", "detail": run_id}
                     break
-                inflight[i] = _Child(i, run_id, subprocess.Popen(launcher(i, run_id), **spawn_kw))
+                inflight[i] = _Child(i, run_id, runner.spawn(runner.parent_death_argv(launcher(i, run_id), "TERM", mechanism=mech), mechanism=mech))
                 a_free = False
             if not inflight and (failures or halted is not None or terminating or next_shard >= span.stop):
                 break

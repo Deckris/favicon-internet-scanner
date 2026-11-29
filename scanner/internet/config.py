@@ -205,8 +205,11 @@ ARCHIVE_KEYS = tuple(ARCHIVE_DEFAULTS)
 #     itself defaults to 16). 0 = leave the variable as the environment has it; otherwise 16 to 16384 (the store never uses less than 16).
 #   launcher_prefix_favicon, launcher_prefix_network: argv words put in front of the worker command of that kind (for example a
 #     systemd-run line that sets memory limits); an empty list is the plain command. The archive process and the ZMap stage never get one.
+#   parent_death: "auto" puts a parent-death wrapper (setpriv --pdeathsig, or a Python stub) in front of every tool and worker the
+#     scanner starts; "off" starts them plain, with no death signal armed by the launcher (the worker's own guard stays).
 MEMORY_DEFAULTS: dict[str, Any] = {"fetch_min_available_gb": 14.0, "store_cache_mib": 512,
-                                   "launcher_prefix_favicon": [], "launcher_prefix_network": []}
+                                   "launcher_prefix_favicon": [], "launcher_prefix_network": [], "parent_death": "auto"}
+PARENT_DEATH_MODES = ("auto", "off")
 MEMORY_KEYS = tuple(MEMORY_DEFAULTS)
 
 HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
@@ -306,6 +309,12 @@ def _cache_mib(value: Any) -> int:
     return n
 
 
+def _parent_death(value: Any) -> str:
+    if value not in PARENT_DEATH_MODES:
+        raise ConfigError(f"operations.parent_death must be one of {', '.join(PARENT_DEATH_MODES)}")
+    return value
+
+
 def _memory_knobs(ops: dict[str, Any]) -> SimpleNamespace:
     """The operations.* memory-limit knobs with their defaults filled in."""
     get = lambda key: ops.get(key, MEMORY_DEFAULTS[key])      # noqa: E731
@@ -315,6 +324,7 @@ def _memory_knobs(ops: dict[str, Any]) -> SimpleNamespace:
         store_cache_mib=_cache_mib(get("store_cache_mib")),
         launcher_prefix_favicon=_words(get("launcher_prefix_favicon"), "operations.launcher_prefix_favicon"),
         launcher_prefix_network=_words(get("launcher_prefix_network"), "operations.launcher_prefix_network"),
+        parent_death=_parent_death(get("parent_death")),
     )
 
 

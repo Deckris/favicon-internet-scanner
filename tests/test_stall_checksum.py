@@ -275,6 +275,7 @@ GOOD_VALUES = {
     ("operations", "archive_mb_per_s"): (6.0, 30.0), ("operations", "archive_escalate_gb"): (5.0, 50.0),
     ("operations", "fetch_min_available_gb"): (0, 20.0), ("operations", "store_cache_mib"): (0, 1024),
     ("operations", "launcher_prefix_favicon"): ([], ["nice"]), ("operations", "launcher_prefix_network"): ([], ["nice"]),
+    ("operations", "parent_death"): ("auto", "off"),
 }
 
 

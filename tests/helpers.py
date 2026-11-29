@@ -341,3 +341,12 @@ class GuardedStubFactory:
         endpoints = {e for e in self.endpoints if owned is None or e[0] in owned}
         return Fetcher(TargetPolicy.for_tests(["198.51.100.0/22"]), None, user_agent="t", document_limits=lim, favicon_limits=lim,
                        allowed_endpoints=endpoints, pacer=pacer, retry_statuses=(), max_retries=0)
+
+
+def unwrap_death(cmd: list[str]) -> list[str]:
+    """The worker command of a spawned argv: what follows the launcher prefix, the ``env`` words and the parent-death wrapper."""
+    import sys
+    for i in range(len(cmd) - 2):
+        if cmd[i] == sys.executable and cmd[i + 1:i + 3] == ["-m", "scanner.internet"]:
+            return list(cmd[i:])
+    return list(cmd)
