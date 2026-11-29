@@ -39,6 +39,7 @@ from scanner.internet import js_icons
 from scanner.internet import outputs
 from scanner.internet import overlap as ovl
 from scanner.internet import pacing
+from scanner.internet import phase as phase_mod
 from scanner.internet import population as pop
 from scanner.internet import preflight as pre
 from scanner.internet import resume as resume_mod
@@ -223,6 +224,7 @@ class _Stages:
         self.cfg = cfg
         self.run_dir = run_dir
         self.guards = guards                 # live checks that touch the network (public IP); off for offline runs
+        self.phase: phase_mod.PhaseMarker | None = None      # set by a favicon-only run: the marker the coordinator reads
         self.label = f"shard {cfg.shard + 1}/{cfg.shards}" if cfg.shards > 1 else "run"
         now = time.monotonic()
         self._next_egress = now + cfg.egress_check_seconds
@@ -739,6 +741,8 @@ def run_favicon_only(
     for sub in ("raw", "normalized", "report"):
         (run_dir / sub).mkdir(parents=True, exist_ok=True)
     st = _Stages(cfg, run_dir, guards=True)
+    st.phase = phase_mod.PhaseMarker(run_dir)
+    st.phase.set("startup")                         # before the fact store is opened
     jobs: list[Any] = []
     counts: dict[str, Any] = dict(prior.get("stage_counts") or {})
     jobs_path = run_dir / "normalized" / "tool_jobs.jsonl"
@@ -759,6 +763,7 @@ def run_favicon_only(
         st.stop_monitor()
         release_stacks()
         restore_signals()
+        st.phase.clear()
     if cfg.compact_outputs:
         try:
             outputs.compact_run(finished)
@@ -1474,6 +1479,8 @@ def _run_stages_with(store, cfg, st, policy, splan, exclusions, run_dir, executo
                 reused_pages[0] += 1
             store.put_favicon(idx, rec)
         try:
+            if st.phase is not None:
+                st.phase.set("fetch")               # the first lookup is issued next
             # every record, reused ones included, goes to the store with its position in the job list
             common = dict(workers=cfg.favicon.workers, max_icons=cfg.favicon.max_icons_per_page, killed=stop,
                           icon_store=icons, on_record=lambda rec: (record_log.append(rec), st.progress()), done=earlier,
@@ -1498,6 +1505,8 @@ def _run_stages_with(store, cfg, st, policy, splan, exclusions, run_dir, executo
                         st.errors["favicon_workers_other"] = f"{len(other)} favicon worker failure(s) not caused by the limiter; first: {other[0]}"[:500]
             else:
                 fav.run_favicon_stage(f, fjobs, **common)
+            if st.phase is not None:
+                st.phase.set("writeout")            # the last lookup has returned
             def js_stage() -> None:
                 nonlocal pacer
                 jf = f
@@ -1526,6 +1535,8 @@ def _run_stages_with(store, cfg, st, policy, splan, exclusions, run_dir, executo
                 st.errors["favicon_deadline"] = f"stage cap of {stage_seconds} s reached; {skipped} of {len(fjobs)} lookups skipped"
         finally:
             # each step on its own: one failing must neither replace the error being handled nor skip the others
+            if st.phase is not None:
+                st.phase.set("writeout")
             st.guard("favicon_records_close", record_log.close)
             counts["favicon_documents_reused"] = reused_pages[0]
             if record_log.dropped:

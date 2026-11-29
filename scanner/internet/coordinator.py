@@ -72,8 +72,13 @@ forever). The hold is a ``pause`` row with reason ``lookahead`` in ``decisions.c
 and ``finished_at``; ``attempts.csv`` has the start and end of every attempt.
 
 Memory limits (each part has its own switch). ``operations.favicon_fetch_max`` (default 0 = no cap) bounds the favicon stages
-that are in their fetch phase at once, while ``favicon_workers`` still bounds the stages that run. The fetch phase is not reported by the worker;
-the coordinator infers it from the one file the stage already writes, ``raw/favicon_records.jsonl``: a favicon stage counts as fetching from its
+that are in their fetch phase at once, while ``favicon_workers`` still bounds the stages that run. The worker reports its phase in the marker file
+``work/.phase/phase.json`` (``phase`` is ``startup``, ``fetch`` or ``writeout``, ``t`` the epoch time of the write; see ``phase``). When that file
+exists, parses and is not older than the start of this attempt, a stage counts as fetching exactly when its phase is ``fetch``, however long its
+log stays silent; a stage that has left ``fetch`` and is back in it counts again. A marker older than the attempt is a leftover of an earlier one and
+is ignored. The cap covers the lookups only; the memory of start-up and write-out is bounded by the RAM check and the store cache. When there is no
+usable marker (missing, unreadable, malformed or from an earlier attempt) the inference applies, unchanged: the
+coordinator watches the one file the stage already writes, ``raw/favicon_records.jsonl``, and a favicon stage counts as fetching from its
 start until its record log has grown at least once in this attempt and has then not grown for ``campaign.FETCH_IDLE_SECONDS``. A start the cap
 refuses stays pending (counter ``fetch_deferrals``). Before a favicon stage starts, ``SpaceGate.admit`` also checks RAM (``operations.fetch_min_available_gb``,
 default 0 = off): the lowest MemAvailable of the last 10 minutes, read from ``/proc/meminfo`` on the injected clock, must reach it. A refusal is the
@@ -107,6 +112,7 @@ from typing import Any, Callable
 from scanner.internet import campaign
 from scanner.internet import measure as measure_mod
 from scanner.internet import outputs
+from scanner.internet import phase as phase_mod
 from scanner.internet import preflight as pre
 from scanner.internet import resume as resume_mod
 from scanner.internet import runner
@@ -726,6 +732,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         nonlocal dirty
         entry = shards[i]
         cmd = stage_command(cfg, config_path, name, i, Path(entry["run_dir"]), confirm, lock_fd, worker_args)
+        launched = clock()                  # before the process exists, so a marker it writes is never older than this
         proc = spawn(cmd, (lock_fd,) if lock_fd is not None else ())
         st = entry["stages"][name]
         now = _now()
@@ -737,7 +744,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         jobs[(i, name)] = job = _Job(i, name, proc)
         job.born = clock()
         if name == "favicon":
-            fetch_track[i] = {"sig": record_log_signature(Path(entry["run_dir"])), "grew": None, "over": False}
+            fetch_track[i] = {"sig": record_log_signature(Path(entry["run_dir"])), "grew": None, "over": False, "born": launched, "phase": None}
         meas.attempt_start(i, name, st["attempts"] + 1, Path(entry["run_dir"]), st.get("limiter_parks", 0))
         meas.decision(i, name, "start", "prerequisite stage done and a slot is free" if name != "zmap" else "no sweep running and nothing holds it back",
                       attempt=st["attempts"] + 1, running_now=count(name), parks=st.get("limiter_parks", 0),
@@ -1024,8 +1031,12 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         return sum(1 for (i, n) in jobs if n == "favicon" and not fetch_track.get(i, {}).get("over"))
 
     def fetch_pass() -> None:
-        """Watch the record log of every running favicon stage (one stat each, at most every ``FETCH_POLL_SECONDS`` of the clock).
-        The fetch of a stage is over when its log has grown in this attempt and has not grown for ``FETCH_IDLE_SECONDS``."""
+        """Decide for every running favicon stage whether it is in its fetch phase (at most every ``FETCH_POLL_SECONDS`` of the clock).
+
+        Precedence: the phase marker of the worker (``phase.read_phase``) wins when it parses and was written in this attempt
+        (its time is not before the start of the attempt): the stage is fetching exactly when the phase is ``fetch``. Without
+        a usable marker the inference applies: the fetch is over when the record log has grown in this attempt and has not
+        grown for ``FETCH_IDLE_SECONDS``. A marker seen once in an attempt stays the last word if the file then disappears."""
         nonlocal dirty
         wall = clock()
         if 0 <= wall - fetch_poll["at"] < FETCH_POLL_SECONDS:
@@ -1034,6 +1045,18 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         for (i, n) in list(jobs):
             tr = fetch_track.get(i)
             if n != "favicon" or tr is None:
+                continue
+            mark = phase_mod.read_phase(shards[i]["run_dir"])
+            if mark is not None and mark["t"] >= tr["born"]:
+                tr["phase"] = mark["phase"]
+            if tr["phase"] is not None:
+                over = tr["phase"] != "fetch"
+                if over != tr["over"]:
+                    tr["over"] = over
+                    dirty = True
+                    log(f"[coordinator] shard {i + 1}/{cfg.shards} favicon: phase {tr['phase']}")
+                    meas.decision(i, "favicon", "fetch_end" if over else "fetch_resume", f"the stage reports the phase {tr['phase']}",
+                                  fetching_now=fetching())
                 continue
             sig = record_log_signature(Path(shards[i]["run_dir"]))
             if sig != tr["sig"]:

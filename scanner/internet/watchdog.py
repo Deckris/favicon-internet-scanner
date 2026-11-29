@@ -70,7 +70,7 @@ def run_dir_signature(run_dir: Path | str) -> tuple[int, ...] | None:
                     for n, entry in enumerate(it):
                         if n >= MAX_ENTRIES:
                             break
-                        if entry.name == "stacks.txt":      # written by the dump itself: not a sign of life
+                        if entry.name in ("stacks.txt", ".phase"):      # written by the dump or the phase marker itself: not a sign of life
                             continue
                         try:
                             out.append(entry.stat().st_mtime_ns)
