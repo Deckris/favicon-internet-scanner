@@ -82,6 +82,7 @@ class Host:
         cfg["binaries"] = {tool: str(self.bin / tool) for tool in ("zmap", "zgrab2", "zdns")}
         cfg["output"] = {"dir": str(self.out), "compact": False}
         cfg["operations"]["kill_switch_file"] = str(self.kill_file)
+        cfg["operations"]["fetch_min_available_gb"] = 0       # the stages run in a process of their own: the host's free memory must not hold them
         cfg["favicon"].update(workers=2, processes=1)
         path = self.root / "scanner.yaml"
         path.write_text(yaml.safe_dump(cfg), encoding="utf-8")

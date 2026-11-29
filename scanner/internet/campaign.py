@@ -17,6 +17,7 @@ With ``pipeline_depth=2`` the shards run as child processes that overlap (see ``
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -414,9 +415,64 @@ class BackgroundSizer:
             self._cond.notify_all()
 
 
+RAM_WINDOW_SECONDS = 600.0          # the lowest MemAvailable of this many seconds is what a favicon start is judged by
+RAM_SAMPLE_SECONDS = 5.0            # MemAvailable is read no more often than this (on the injected clock)
+FETCH_IDLE_SECONDS = 600.0          # a favicon stage whose record log has not grown for this long is no longer counted as fetching
+RAM_ALERT_SECONDS = 1800.0          # a RAM hold with no stage of ours running this long raises an ALERT line (nothing is stopped)
+
+
+def read_mem_available_kb(proc_root: Path | str) -> int | None:
+    """MemAvailable in kB from ``proc_root``/meminfo; None when the file or the line cannot be read."""
+    try:
+        for line in (Path(proc_root) / "meminfo").read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class RamWindow:
+    """MemAvailable over the last ``window`` seconds, kept in a small ring buffer filled by ``sample``.
+
+    ``sample`` reads ``proc_root``/meminfo at most every ``RAM_SAMPLE_SECONDS`` of the injected clock (it never sleeps), so the loop
+    of the coordinator can call it on every pass. ``minimum_gb`` is the lowest reading still inside the window, or None when there is
+    none: a meminfo that cannot be read gives no reading, and ``unreadable`` says the last attempt failed. The window starts empty:
+    a coordinator that has just started judges by the readings it has taken so far."""
+
+    def __init__(self, proc_root: Path | str, clock: Callable[[], float] = time.time, window: float = RAM_WINDOW_SECONDS,
+                 every: float = RAM_SAMPLE_SECONDS) -> None:
+        self.proc_root, self.clock, self.window, self.every = Path(proc_root), clock, float(window), float(every)
+        self.readings: collections.deque[tuple[float, int]] = collections.deque(maxlen=int(window / max(every, 1e-9)) + 8)
+        self.unreadable = False
+        self.failures = 0
+        self._last = float("-inf")
+
+    def sample(self) -> None:
+        now = self.clock()
+        if 0 <= now - self._last < self.every:
+            return
+        self._last = now
+        kb = read_mem_available_kb(self.proc_root)
+        if kb is None:
+            self.unreadable = True
+            self.failures += 1
+            return
+        self.unreadable = False
+        self.readings.append((now, kb))
+
+    def minimum_gb(self) -> float | None:
+        now = self.clock()
+        while self.readings and now - self.readings[0][0] > self.window:
+            self.readings.popleft()
+        return min((kb for _, kb in self.readings), default=None) / 2**20 if self.readings else None
+
+
 @dataclass(frozen=True)
 class SpaceVerdict:
-    """The answer of ``SpaceGate.admit``: may this stage start, and the numbers behind it (bytes)."""
+    """The answer of ``SpaceGate.admit``: may this stage start, and the numbers behind it (bytes).
+
+    ``reason`` names the check that refused (``floor`` or ``ram``); it is only meaningful when ``ok`` is False."""
     ok: bool
     free: int | None            # free bytes on the active output disk (None: could not be read, the start is refused)
     reserved: int               # bytes the shards already on the disk may still add
@@ -425,8 +481,14 @@ class SpaceVerdict:
     headroom: int               # kept free on top of the floor so that a favicon start can still follow
     waiting_archive: int        # finished shards that have not been exported
     waiting_bytes: int          # what they hold
+    reason: str = "floor"
+    ram_min_gb: float | None = None     # the lowest MemAvailable of the window (reason ``ram``)
+    ram_need_gb: float = 0.0            # what it has to be at least
 
     def message(self) -> str:
+        if self.reason == "ram":
+            return (f"the lowest MemAvailable of the last {RAM_WINDOW_SECONDS / 60:.0f} minutes is {self.ram_min_gb:.1f} GiB, "
+                    f"a favicon stage needs at least {self.ram_need_gb:.1f} GiB")
         if self.free is None:
             return "the free space could not be read"
         kept = f" plus {self.headroom / GIB:.0f} GB kept for the later stages" if self.headroom else ""
@@ -469,7 +531,9 @@ class SpaceGate:
 
     def __init__(self, shards: dict[int, dict[str, Any]], *, floor_gb: float, path: Any,
                  usage: Callable[[Any], Any] = shutil.disk_usage, size_of: Callable[[Any], int] = outputs.tree_bytes,
-                 clock: Callable[[], float] = time.time, max_measures_per_pass: int | None = None) -> None:
+                 clock: Callable[[], float] = time.time, max_measures_per_pass: int | None = None,
+                 ram: RamWindow | None = None, ram_min_gb: float = 0.0) -> None:
+        self.ram, self.ram_min_gb = ram, float(ram_min_gb)     # the RAM check of a favicon start; off without a window or a threshold
         self.shards, self.floor_gb, self.path = shards, float(floor_gb), Path(path)
         self.usage, self.size_of, self.clock = usage, size_of, clock
         self.max_measures = max_measures_per_pass          # None: no limit; else shard sizes measured between two ``begin_pass`` calls
@@ -533,6 +597,21 @@ class SpaceGate:
         return total
 
     def admit(self, i: int, stage: str) -> SpaceVerdict:
+        """The single place where a start is judged: the free-space rule first, then (favicon only) the RAM rule.
+
+        The checks are tried in this order and the first that refuses gives the verdict and its ``reason``. The RAM check looks
+        at the lowest MemAvailable of the window and never at the disk, the floor rule never at RAM, so neither can hide or
+        satisfy the other; a RAM refusal is not a floor refusal, so it never ends a campaign. Without a window, without a
+        threshold, or when MemAvailable cannot be read (no reading), the RAM check admits."""
+        verdict = self._admit_floor(i, stage)
+        if not verdict.ok or stage != "favicon" or self.ram is None or self.ram_min_gb <= 0:
+            return verdict
+        low = self.ram.minimum_gb()
+        if low is None or low >= self.ram_min_gb:
+            return verdict
+        return replace(verdict, ok=False, reason="ram", ram_min_gb=low, ram_need_gb=self.ram_min_gb)
+
+    def _admit_floor(self, i: int, stage: str) -> SpaceVerdict:
         floor, free = int(self.floor_gb * GIB), self.free()
         n, nbytes = self.waiting()
         headroom = int(SPACE_HEADROOM_GB[stage] * GIB)

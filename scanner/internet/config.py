@@ -113,6 +113,8 @@ class ScanConfig:
     tuning: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**TUNING_DEFAULTS))    # operations.* knobs, see TUNING_DEFAULTS
     measure: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**MEASURE_DEFAULTS))  # operations.log_* switches, see MEASURE_DEFAULTS
     archive_knobs: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**ARCHIVE_DEFAULTS))   # operations.archive_* knobs, see ARCHIVE_DEFAULTS
+    memory_knobs: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(
+        **{k: tuple(v) if isinstance(v, list) else v for k, v in MEMORY_DEFAULTS.items()}))   # operations.* memory limits, see MEMORY_DEFAULTS
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -142,7 +144,7 @@ def sha256_file(path: Path) -> str:
 # the free-space floor, the hang timeouts and the free-restart caps. They schedule and supervise a run and change
 # nothing it measures. They are never written into the stored config by default, so an existing config keeps its checksum.
 TUNING_DEFAULTS: dict[str, Any] = {
-    "favicon_fetch_max": 2,                  # favicon stages in their fetch phase at once
+    "favicon_fetch_max": 2,                  # favicon stages in their fetch phase at once (0 = no cap)
     "lookahead_shards": 6,                   # shards that may wait for their network stage before ZMap stops starting sweeps (0 = no cap)
     "min_free_gb": 60,                       # free space (GB) the active output disk keeps; no decoupled start passes below it (0 = off)
     "network_hang_minutes": 20,              # a network stage with no output, sockets or CPU this long counts as hung (0 = off)
@@ -194,6 +196,19 @@ MEASURE_KEYS = tuple(MEASURE_DEFAULTS)
 ARCHIVE_DEFAULTS: dict[str, float] = {"archive_mb_per_s": 12.0, "archive_escalate_gb": 20.0}
 ARCHIVE_KEYS = tuple(ARCHIVE_DEFAULTS)
 
+# The memory limits of the decoupled coordinator (see the coordinator module documentation). Like the archive knobs they stay out of the checksum
+# and of the stored config, and they are kept apart from TUNING_DEFAULTS so that the manifest of every shard keeps its tuning block
+# (the values in force are written into campaign.json instead). Each has its own switch:
+#   fetch_min_available_gb: a favicon stage starts only while the lowest MemAvailable of the last 10 minutes is at least this many GiB (14 GiB is about 15.0 GB)
+#     (0 = no RAM check); adjust it to the memory a favicon stage needs on the host.
+#   store_cache_mib: SCANNER_STORE_CACHE_MIB handed to a favicon stage (the SQLite page cache of its store, per open store; the store
+#     itself defaults to 16). 0 = leave the variable as the environment has it; otherwise 16 to 16384 (the store never uses less than 16).
+#   launcher_prefix_favicon, launcher_prefix_network: argv words put in front of the worker command of that kind (for example a
+#     systemd-run line that sets memory limits); an empty list is the plain command. The archive process and the ZMap stage never get one.
+MEMORY_DEFAULTS: dict[str, Any] = {"fetch_min_available_gb": 14.0, "store_cache_mib": 512,
+                                   "launcher_prefix_favicon": [], "launcher_prefix_network": []}
+MEMORY_KEYS = tuple(MEMORY_DEFAULTS)
+
 HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
     "measurement": ("zgrab_senders", "zgrab_parallel_batches", "zgrab_batch_size", "limiter_socket",
                     "zmap_source_ports"),
@@ -202,7 +217,7 @@ HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
                 "prefetch", "fast_jobs"),
     # How long a stage may go without a sign of progress before it is aborted. It decides when a run is stopped, not
     # what it measures, and a host with slower disks needs a longer limit than a fast one.
-    "operations": ("stall_minutes", *TUNING_KEYS, *MEASURE_KEYS, *ARCHIVE_KEYS),
+    "operations": ("stall_minutes", *TUNING_KEYS, *MEASURE_KEYS, *ARCHIVE_KEYS, *MEMORY_KEYS),
     # The live exclusions overlay: an opt-out must take effect without starting a new campaign.
     "target_policy": ("exclusions_overlay_file",),
     # The CT name list sits at a different path on each host; the manifest records the file's SHA-256.
@@ -273,12 +288,42 @@ def _archive_knobs(ops: dict[str, Any]) -> SimpleNamespace:
     )
 
 
+def _words(value: Any, name: str) -> tuple[str, ...]:
+    """A launcher prefix: a list of non-empty strings (argv words), at most 64. A single string is refused (it would need splitting)."""
+    if not isinstance(value, (list, tuple)) or len(value) > 64:
+        raise ConfigError(f"{name} must be a list of at most 64 words")
+    for word in value:
+        if not isinstance(word, str) or not word or "\0" in word:
+            raise ConfigError(f"{name} must hold non-empty strings only")
+    return tuple(value)
+
+
+def _cache_mib(value: Any) -> int:
+    """0 (pass nothing) or 16 to 16384 MiB: the store raises anything below 16 to 16, so 1 to 15 would not mean what it says."""
+    n = _int(value, "operations.store_cache_mib", 0, 16384)
+    if 0 < n < 16:
+        raise ConfigError("operations.store_cache_mib must be 0 (pass nothing) or from 16 to 16384; the store never uses less than 16 MiB")
+    return n
+
+
+def _memory_knobs(ops: dict[str, Any]) -> SimpleNamespace:
+    """The operations.* memory-limit knobs with their defaults filled in."""
+    get = lambda key: ops.get(key, MEMORY_DEFAULTS[key])      # noqa: E731
+    return SimpleNamespace(
+        fetch_min_available_gb=_float(_number(get("fetch_min_available_gb"), "operations.fetch_min_available_gb"),
+                                      "operations.fetch_min_available_gb", 0.0, 10**4),
+        store_cache_mib=_cache_mib(get("store_cache_mib")),
+        launcher_prefix_favicon=_words(get("launcher_prefix_favicon"), "operations.launcher_prefix_favicon"),
+        launcher_prefix_network=_words(get("launcher_prefix_network"), "operations.launcher_prefix_network"),
+    )
+
+
 def _tuning(ops: dict[str, Any]) -> SimpleNamespace:
     """The operations.* tuning knobs with their defaults filled in."""
     d = TUNING_DEFAULTS
     get = lambda key: ops.get(key, d[key])      # noqa: E731
     return SimpleNamespace(
-        favicon_fetch_max=_int(get("favicon_fetch_max"), "operations.favicon_fetch_max", 1, 64),
+        favicon_fetch_max=_int(get("favicon_fetch_max"), "operations.favicon_fetch_max", 0, 64),
         lookahead_shards=_int(get("lookahead_shards"), "operations.lookahead_shards", 0, 10**4),
         min_free_gb=_float(_number(get("min_free_gb"), "operations.min_free_gb"), "operations.min_free_gb", 0.0, 10**6),
         network_hang_minutes=_int(get("network_hang_minutes"), "operations.network_hang_minutes", 0, 10**5),
@@ -618,7 +663,7 @@ def load_config(path: Path, *, base_dir: Path | None = None, require_approval: b
         raise ConfigError("fetch.user_agent must embed the transparency contact or info URL")
     out = _section(raw, "output", {"dir", "max_listed_targets", "compact", "prune_raw_keep_every"}, {"dir"})
     ops = _section(raw, "operations", {"kill_switch_file", "egress_check_seconds", "min_free_mib", "min_free_gb_between_shards", "stall_minutes",
-                                                 *TUNING_KEYS, *MEASURE_KEYS, *ARCHIVE_KEYS},
+                                                 *TUNING_KEYS, *MEASURE_KEYS, *ARCHIVE_KEYS, *MEMORY_KEYS},
                    {"kill_switch_file"})
     bins = _section({"binaries": raw.get("binaries") or {}}, "binaries", {"zmap", "zgrab2", "zdns"}, set())
 
@@ -644,6 +689,7 @@ def load_config(path: Path, *, base_dir: Path | None = None, require_approval: b
         tuning=_tuning(ops),
         measure=_measure(ops),
         archive_knobs=_archive_knobs(ops),
+        memory_knobs=_memory_knobs(ops),
         exclusions_overlay_file=rel(tp["exclusions_overlay_file"]) if tp.get("exclusions_overlay_file") else None,
         exclusions_file=excl_file, exclusions_sha256=str(tp["exclusions_sha256"]).lower(),
         approval_file=rel(tp["approval_file"]),

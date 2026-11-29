@@ -7,7 +7,8 @@ long campaign can be explained afterwards:
 * ``moves.csv``         each move of a shard's files between disks
 * ``attempts.csv``      every attempt of every stage
 * ``disk_1min.csv``     per-disk counters from ``/proc/diskstats``, once a minute
-* ``capacity_5min.csv`` free space per mount and bytes of active, finished and archive-waiting shards, every 5 minutes
+* ``capacity_5min.csv`` free space per mount and bytes of active, finished and archive-waiting shards, every 5 minutes, each row with the
+                        1-minute load average (one small file read per sample)
 * ``dstate.csv``        stage workers that are in uninterruptible sleep (state D), every 10 seconds
 * ``cgroup_10s.csv``    memory counters of a stage's own cgroup, every 10 seconds
 * ``coord_state.jsonl`` the coordinator's scheduling state, one line per change
@@ -46,7 +47,7 @@ COLUMNS: dict[str, tuple[str, ...]] = {
                  "limiter_parks", "note"),
     "disk_1min": ("utc", "device", "reads", "reads_merged", "sectors_read", "ms_reading", "writes", "writes_merged",
                   "sectors_written", "ms_writing", "ios_in_progress", "ms_io", "ms_weighted_io"),
-    "capacity_5min": ("utc", "kind", "name", "path", "total_bytes", "free_bytes", "shards", "bytes", "shards_with_known_size"),
+    "capacity_5min": ("utc", "kind", "name", "path", "total_bytes", "free_bytes", "shards", "bytes", "shards_with_known_size", "loadavg_1min"),
     "dstate": ("utc", "shard", "stage", "pid", "state", "in_d_since_utc", "wchan"),
     "cgroup_10s": ("utc", "shard", "stage", "pid", "cgroup", "memory_current", "memory_peak", "low", "high", "max", "oom",
                    "oom_kill", "oom_group_kill"),
@@ -482,8 +483,16 @@ class Measurements:
                 continue
             self.streams["disk_1min"].write(dict(zip(COLUMNS["disk_1min"], [stamp, name, *values])))
 
+    def _loadavg(self) -> str | None:
+        """The 1-minute load average from ``proc_root``/loadavg, written on every row of a capacity sample; None where it cannot be read."""
+        try:
+            return (self.proc_root / "loadavg").read_text(encoding="ascii", errors="replace").split()[0]
+        except (OSError, IndexError):
+            return None
+
     def _sample_capacity(self, state: dict[str, Any]) -> None:
         stamp = self.utc()
+        load = self._loadavg()
         for label, path in self.mounts.items():
             try:
                 u = self.usage(_nearest_dir(path))
@@ -491,7 +500,7 @@ class Measurements:
             except OSError as exc:
                 self._read_failed("capacity_5min", exc)
                 continue
-            self.streams["capacity_5min"].write({"utc": stamp, "kind": "mount", "name": label, "path": str(path), **row})
+            self.streams["capacity_5min"].write({"utc": stamp, "kind": "mount", "name": label, "path": str(path), "loadavg_1min": load, **row})
         groups: dict[str, list[int | None]] = {"active": [], "finished": [], "archive_waiting": []}
         try:
             for entry in state["shard_states"].values():
@@ -511,7 +520,7 @@ class Measurements:
         for kind, sizes in groups.items():
             known = [x for x in sizes if x is not None]
             self.streams["capacity_5min"].write({"utc": stamp, "kind": kind, "shards": len(sizes), "bytes": sum(known),
-                                                 "shards_with_known_size": len(known)})
+                                                 "shards_with_known_size": len(known), "loadavg_1min": load})
 
     # ----- end
 

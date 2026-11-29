@@ -70,6 +70,18 @@ forever). The hold is a ``pause`` row with reason ``lookahead`` in ``decisions.c
 ``campaign.json``. Every stage record keeps ``first_started_at`` (the first start of the stage) next to ``started_at`` (the latest attempt)
 and ``finished_at``; ``attempts.csv`` has the start and end of every attempt.
 
+Memory limits (each part has its own switch). ``operations.favicon_fetch_max`` (default 2, 0 = no cap) bounds the favicon stages
+that are in their fetch phase at once, while ``favicon_workers`` still bounds the stages that run. The fetch phase is not reported by the worker;
+the coordinator infers it from the one file the stage already writes, ``raw/favicon_records.jsonl``: a favicon stage counts as fetching from its
+start until its record log has grown at least once in this attempt and has then not grown for ``campaign.FETCH_IDLE_SECONDS``. A start the cap
+refuses stays pending (counter ``fetch_deferrals``). Before a favicon stage starts, ``SpaceGate.admit`` also checks RAM (``operations.fetch_min_available_gb``,
+default 14, 0 = off): the lowest MemAvailable of the last 10 minutes, read from ``/proc/meminfo`` on the injected clock, must reach it. A refusal is the
+hold reason ``ram``: a pause row and a matching resume row in ``decisions.csv``, the counters in ``memory_gate`` of ``campaign.json``; it never halts the
+campaign, uses no attempt and is not an archive fault. With nothing of ours running and the RAM still low after ``campaign.RAM_ALERT_SECONDS`` an ALERT line
+is written and the hold goes on; an unreadable meminfo gives no hold (logged once). ``operations.store_cache_mib`` is handed to favicon stages as
+``SCANNER_STORE_CACHE_MIB``, and ``operations.launcher_prefix_favicon`` and ``launcher_prefix_network`` put a command (for example ``systemd-run``) in front of a stage
+worker; both are applied in ``launcher_argv``, called by ``stage_command``, the one place where the argv of a stage is built. The archive process never gets either.
+
 A ZMap sweep unit that is lost after the zmap stage was marked done (missing from the fact store, or reported by the network
 worker with ``EXIT_ZMAP_MISSING``) sends the shard back to a pending zmap stage. The sweep then repeats only the missing
 units, because the finished ones are kept in the store. Such a return is counted in ``resweeps`` and capped at ``max_attempts``.
@@ -129,6 +141,7 @@ RUN_DIR = Path("/run/scanner")
 HEARTBEAT_SECONDS = 60.0              # stage heartbeats and the periodic write of campaign.json; events write at once
 EGRESS_UNKNOWN_LIMIT = 3        # consecutive failed egress lookups tolerated before a sweep start is given up on
 STOP_GRACE_SECONDS = 120.0
+FETCH_POLL_SECONDS = 10.0             # the record log of a running favicon stage is looked at this often at most
 ARCHIVE_DIR = "archive"               # in the campaign directory: worker.json, control.json, result.json of the archive child
 ARCHIVE_ESCALATE_RELAX_GB = 10.0      # the child goes back to low priority only when the free space is this much above the line that escalated it
 
@@ -307,7 +320,32 @@ def stage_command(cfg: Any, config_path: Path, stage: str, shard: int, run_dir: 
     overlay = getattr(cfg, "exclusions_overlay_file", None)
     if overlay:                                             # a command-line overlay is not in the config file the worker loads
         cmd += ["--exclusions-overlay", str(overlay)]
-    return cmd + list(extra_args)
+    return launcher_argv(cfg, stage, cmd + list(extra_args))
+
+
+def launcher_argv(cfg: Any, stage: str, cmd: list[str]) -> list[str]:
+    """The argv a stage is started with: the worker command behind its launcher prefix and, for a favicon stage, the cache setting.
+
+    This is the one place where a stage's argv is wrapped. ``operations.launcher_prefix_<stage>`` (network, favicon) goes first; then
+    ``env SCANNER_STORE_CACHE_MIB=<n>`` for a favicon stage when ``operations.store_cache_mib`` is above 0. Both are plain argv words that end in
+    an exec of the worker, so the pid the coordinator holds stays the worker's own (a launcher that does not exec, such as a service
+    that runs the worker elsewhere, is not supported). A ZMap sweep and the archive process are never wrapped."""
+    knobs = getattr(cfg, "memory_knobs", None)
+    if knobs is None or stage not in ("network", "favicon"):
+        return cmd
+    prefix = list(getattr(knobs, f"launcher_prefix_{stage}", ()) or ())
+    cache = int(getattr(knobs, "store_cache_mib", 0) or 0)
+    env = ["env", f"SCANNER_STORE_CACHE_MIB={cache}"] if stage == "favicon" and cache > 0 else []
+    return [*prefix, *env, *cmd]
+
+
+def record_log_signature(run_dir: Path) -> tuple[int, int] | None:
+    """Size and modification time of the favicon record log of a shard, or None when there is none yet. One ``stat``."""
+    try:
+        st = (run_dir / "raw" / "favicon_records.jsonl").stat()
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
 
 
 def archive_command(run_dir: Path, dest: Path, result: Path, control: Path, rate_mb_per_s: float, remove_source: bool,
@@ -605,8 +643,31 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     # sweep gate saw before it ended is out of date, so such a pass never ends the campaign for lack of space)
     arch: dict[str, Any] = {"job": None, "mode": "idle", "ended": False}
     archive_fault: dict[int, dict[str, Any]] = {}      # shard -> failures, last error, retry_at: exports that failed and are tried again
-    space_hold: dict[str, Any] = {"reason": None, "start": None, "verdict": None}     # what held a start back in this pass of the loop
-    space_state: dict[str, Any] = {"reason": (state.get("space_gate") or {}).get("paused")}     # the pause in force: None, "floor" or "archive_failed"
+    space_hold: dict[str, Any] = {"reason": None, "start": None, "verdict": None, "ram": False}     # what held a start back in this pass of the loop
+    memory = getattr(cfg, "memory_knobs", None)
+    fetch_max = int(getattr(tuning, "favicon_fetch_max", 2) or 0)       # favicon stages in their fetch phase at once; 0 = no cap
+    ram_min_gb = float(getattr(memory, "fetch_min_available_gb", 0.0) or 0.0)
+    ram = campaign.RamWindow(proc_root, clock) if ram_min_gb > 0 else None
+    space.ram, space.ram_min_gb = ram, ram_min_gb
+    earlier = state.get("memory_gate") or {}
+    # what is in force, and the counters (they carry over a restart of the coordinator)
+    mem_gate: dict[str, Any] = {
+        "favicon_fetch_max": fetch_max, "fetch_min_available_gb": ram_min_gb, "store_cache_mib": int(getattr(memory, "store_cache_mib", 0) or 0),
+        "launcher_prefix_favicon": list(getattr(memory, "launcher_prefix_favicon", ()) or ()),
+        "launcher_prefix_network": list(getattr(memory, "launcher_prefix_network", ()) or ()),
+        "favicon_processes": getattr(getattr(cfg, "favicon", None), "processes", None),
+        "zgrab_parallel_batches": getattr(getattr(cfg, "measurement", None), "zgrab_parallel_batches", None),
+        "paused": None, "ram_holds": int(earlier.get("ram_holds", 0) or 0), "ram_hold_seconds": float(earlier.get("ram_hold_seconds", 0.0) or 0.0),
+        "fetch_deferrals": int(earlier.get("fetch_deferrals", 0) or 0), "ram_alerts": int(earlier.get("ram_alerts", 0) or 0),
+        "meminfo_unreadable": 0, "fetching": 0, "ram_min_gb": None}
+    state["memory_gate"] = mem_gate
+    ram_hold: dict[str, Any] = {"since": None, "alerted": False}      # the RAM hold in force: its start on the clock, and whether it raised an ALERT
+    fetch_track: dict[int, dict[str, Any]] = {}         # running favicon stages: record-log signature, last growth on the clock, fetch over
+    fetch_held = {"on": False, "now": False}            # a favicon start is refused by the fetch cap right now
+    fetch_poll = {"at": float("-inf")}
+    # the pause in force: None, "floor" or "archive_failed". A RAM pause is never carried over: the coordinator that held it closed it (or died),
+    # and the new one must open its own pause row, count the spell and time the alert from its own start.
+    space_state: dict[str, Any] = {"reason": None if (state.get("space_gate") or {}).get("paused") == "ram" else (state.get("space_gate") or {}).get("paused")}
     lookahead = int(getattr(tuning, "lookahead_shards", 0) or 0)      # the ZMap look-ahead cap; 0 or less: no cap
     look_held = {"on": False}                           # a sweep is held back by the cap right now (its own pause, never a space hold)
     look_gate: dict[str, Any] = {"limit": lookahead, "paused": None,       # a restarted coordinator holds nothing yet
@@ -667,14 +728,19 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         entry["status"] = derive_status(entry["stages"])
         jobs[(i, name)] = job = _Job(i, name, proc)
         job.born = clock()
+        if name == "favicon":
+            fetch_track[i] = {"sig": record_log_signature(Path(entry["run_dir"])), "grew": None, "over": False}
         meas.attempt_start(i, name, st["attempts"] + 1, Path(entry["run_dir"]), st.get("limiter_parks", 0))
         meas.decision(i, name, "start", "prerequisite stage done and a slot is free" if name != "zmap" else "no sweep running and nothing holds it back",
-                      attempt=st["attempts"] + 1, running_now=count(name), parks=st.get("limiter_parks", 0))
+                      attempt=st["attempts"] + 1, running_now=count(name), parks=st.get("limiter_parks", 0),
+                      **({"fetching_now": fetching(), "fetch_max": fetch_max, "ram_min_gb": ram_min_now()} if name == "favicon" else {}))
         swept_ok.discard(i)
         dirty = True
         log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} started (attempt {st['attempts'] + 1}, pid {st['owner_pid']})")
 
     def settle(job: _Job, rc: int) -> None:
+        if job.stage == "favicon":
+            fetch_track.pop(job.shard, None)
         st = shards[job.shard]["stages"][job.stage]
         before = st["attempts"]
         manifest = campaign._manifest(Path(shards[job.shard]["run_dir"]))
@@ -923,7 +989,11 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         return sum(1 for (_, n) in jobs if n == name)
 
     def hold(reason: str, i: int, name: str, verdict: Any) -> None:
-        if space_hold["reason"] is None:
+        # first refusal wins, except that a floor refusal replaces a RAM one: only the floor can halt or starve a sweep, and a real
+        # disk shortage must not wait unseen behind a RAM hold (space_pass closes the RAM spell and opens the floor one)
+        if reason == "ram":
+            space_hold["ram"] = True            # a favicon start waits for RAM in this pass: what it frees later may still make room
+        if space_hold["reason"] is None or (reason == "floor" and space_hold["reason"] == "ram"):
             space_hold.update(reason=reason, start=(i, name), verdict=verdict)
 
     def admit(i: int, name: str) -> bool:
@@ -934,8 +1004,44 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             return False
         verdict = space.admit(i, name)
         if not verdict.ok:
-            hold("floor", i, name, verdict)
+            hold(verdict.reason, i, name, verdict)
         return verdict.ok
+
+    def ram_min_now() -> float | None:
+        low = ram.minimum_gb() if ram is not None else None
+        return None if low is None else round(low, 2)
+
+    def fetching() -> int:
+        """Favicon stages of ours that count as in their fetch phase: running, and not yet seen to have finished it."""
+        return sum(1 for (i, n) in jobs if n == "favicon" and not fetch_track.get(i, {}).get("over"))
+
+    def fetch_pass() -> None:
+        """Watch the record log of every running favicon stage (one stat each, at most every ``FETCH_POLL_SECONDS`` of the clock).
+        The fetch of a stage is over when its log has grown in this attempt and has not grown for ``FETCH_IDLE_SECONDS``."""
+        nonlocal dirty
+        wall = clock()
+        if 0 <= wall - fetch_poll["at"] < FETCH_POLL_SECONDS:
+            return
+        fetch_poll["at"] = wall
+        for (i, n) in list(jobs):
+            tr = fetch_track.get(i)
+            if n != "favicon" or tr is None:
+                continue
+            sig = record_log_signature(Path(shards[i]["run_dir"]))
+            if sig != tr["sig"]:
+                tr["sig"], tr["grew"] = sig, wall
+                if tr["over"]:                  # a fetch that stalled and went on: it holds its memory again, so it counts again
+                    tr["over"] = False
+                    dirty = True
+                    meas.decision(i, "favicon", "fetch_resume", "the record log grew again", fetching_now=fetching())
+            elif tr["over"]:
+                continue
+            elif tr["grew"] is not None and wall - tr["grew"] >= campaign.FETCH_IDLE_SECONDS:
+                tr["over"] = True
+                dirty = True
+                log(f"[coordinator] shard {i + 1}/{cfg.shards} favicon: its record log has not grown for {wall - tr['grew']:.0f} s; "
+                    "the fetch phase is counted as over")
+                meas.decision(i, "favicon", "fetch_end", "the record log stopped growing", idle_seconds=round(wall - tr["grew"]), fetching_now=fetching())
 
     def export_failed(key: int, error: str, seconds: float | None = None) -> None:
         fault = archive_fault.setdefault(key, {"failures": 0, "alerted": False})
@@ -1096,6 +1202,15 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             return
         previous, space_state["reason"] = space_state["reason"], reason
         i, name = space_hold["start"] or (None, None)
+        wall = clock()
+        if previous == "ram" and ram_hold["since"] is not None:       # a RAM spell ends: add it up
+            mem_gate["ram_hold_seconds"] = round(mem_gate["ram_hold_seconds"] + max(0.0, wall - ram_hold["since"]), 1)
+        if reason == "ram":
+            mem_gate["ram_holds"] += 1
+            ram_hold.update(since=wall, alerted=False)
+        else:
+            ram_hold.update(since=None, alerted=False)
+        mem_gate["paused"] = "ram" if reason == "ram" else None
         free, waiting = space.free(), space.waiting()
         inputs = {"free_gb": None if free is None else round(free / campaign.GIB, 1),
                   "reserved_gb": round(space.reserved() / campaign.GIB, 1) if space.enabled else 0.0, "floor_gb": space.floor_gb,
@@ -1103,15 +1218,28 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         dirty = True
         if reason:
             verdict = space_hold["verdict"]
-            text = (verdict.message() if reason == "floor" and verdict is not None
+            text = (verdict.message() if reason in ("floor", "ram") and verdict is not None
                     else "; ".join(f"shard {k + 1}: {f['error']}" for k, f in sorted(archive_fault.items())) or "an export failed")
             log(f"[coordinator] no stage starts for now ({reason}): {text}")
-            meas.decision(i, name, "pause", reason, **inputs)
+            if previous:                    # a hold that turns into another one is closed first: every pause row has its resume row
+                meas.decision(None, None, "resume", f"was held for {previous}", **inputs)
+            meas.decision(i, name, "pause", reason, **({"ram_min_gb": round(verdict.ram_min_gb, 2), "ram_need_gb": verdict.ram_need_gb}
+                                                          if reason == "ram" and verdict is not None else {}), **inputs)
             state["space_gate"] = {"paused": reason, "since": _now(), **inputs}
         else:
             log(f"[coordinator] starts resume (they were held for {previous})")
             meas.decision(None, None, "resume", f"was held for {previous}", **inputs)
             state["space_gate"] = {"paused": None, "since": _now(), **inputs}
+
+    def ram_alert() -> None:
+        """A RAM hold that goes on with none of its stages running is reported once per spell; nothing is stopped or restarted."""
+        if ram_hold["since"] is None or ram_hold["alerted"] or jobs or clock() - ram_hold["since"] < campaign.RAM_ALERT_SECONDS:
+            return
+        ram_hold["alerted"] = True
+        mem_gate["ram_alerts"] += 1
+        write_alert(f"no favicon stage starts: the lowest MemAvailable of the last {campaign.RAM_WINDOW_SECONDS / 60:.0f} minutes is "
+                    f"{ram_min_now()} GiB, {ram_min_gb:.1f} GiB needed, and none of the campaign's stages is running for {clock() - ram_hold['since']:.0f} s; "
+                    "waiting (nothing is stopped); check what else uses the memory or lower operations.fetch_min_available_gb")
 
     def starve(i: int) -> bool:
         """A sweep the free-space floor refused: counts as starved when fewer shards wait than there are network workers (the
@@ -1182,11 +1310,25 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             starved["now"] = False
             nxt: list[int] = []
             space.begin_pass()
-            space_hold.update(reason=None, start=None, verdict=None)
+            space_hold.update(reason=None, start=None, verdict=None, ram=False)
+            fetch_pass()
+            if ram is not None:
+                ram.sample()
+                if ram.unreadable:
+                    if "ram_unreadable" not in notes:
+                        note("ram_unreadable", "MemAvailable cannot be read from meminfo: the RAM check admits every favicon start until it can")
+                        meas.decision(None, "favicon", "ram_unreadable", "meminfo cannot be read; the RAM check admits")
+                    mem_gate["meminfo_unreadable"] = ram.failures
+                else:
+                    notes.discard("ram_unreadable")
+            fetch_held["now"] = False
             if stopping is None and halted is None:
                 for name, limit, needs in (("favicon", f_workers, "network"), ("network", n_workers, "zmap")):
                     for i in pending(name, needs):
                         if count(name) >= limit:
+                            break
+                        if name == "favicon" and fetch_max > 0 and fetching() >= fetch_max:
+                            fetch_held["now"] = True        # a slot is free but two stages are still fetching
                             break
                         if name == "network" and sweeps_lost(i):
                             reopen_zmap(i, "sweep units are missing from the fact store")
@@ -1229,10 +1371,19 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 look_gate["sweeps_starved"] += 1       # counted once per spell, not once per pass
                 dirty = True
             starved["on"] = starved["now"]
+            if fetch_held["now"] and not fetch_held["on"]:
+                mem_gate["fetch_deferrals"] += 1          # counted once per spell, not once per pass
+                dirty = True
+                meas.decision(None, "favicon", "hold_start", "the fetch cap is reached", fetching_now=fetching(), fetch_max=fetch_max)
+            elif fetch_held["on"] and not fetch_held["now"]:
+                meas.decision(None, "favicon", "release_start", "a favicon stage is no longer fetching", fetching_now=fetching(), fetch_max=fetch_max)
+            fetch_held["on"] = fetch_held["now"]
+            mem_gate["fetching"], mem_gate["ram_min_gb"] = fetching(), ram_min_now()
             archive_pass()
             finished_sizes()
             if stopping is None and halted is None:
                 space_pass()
+                ram_alert()
                 lookahead_pass(capped, nxt[0] if nxt else None)
                 meas.decision_if_changed("blocked", blocked_zmap, nxt[0] if blocked_zmap and nxt else None, "zmap",
                                          "hold_sweep" if blocked_zmap else "release_sweep", blocked_zmap or "no hold",
@@ -1262,14 +1413,14 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                               "detail": f"{len(skipped_failed)} stage(s) failed and were skipped: "
                                         + "; ".join(f"{f['stage']} of shard {f['shard']}" for f in skipped_failed)[:300]}
                     break
-                if (space_hold["reason"] == "floor" and not archive_fault and arch["job"] is None and not arch["ended"]
+                if (space_hold["reason"] == "floor" and not space_hold["ram"] and not archive_fault and arch["job"] is None and not arch["ended"]
                         and not (archive is not None and campaign.archive_candidates(state))
                         and not any(st["status"] == "pending" and (st.get("not_before") or 0) > clock()
                                     for e in shards.values() for st in e["stages"].values())):
                     # nothing is running, nothing can be exported and the floor still holds the next start back: end resumable
                     i, name = space_hold["start"]
                     verdict = space.admit(i, name)              # looked at again: an export in this pass may have made room
-                    if not verdict.ok:
+                    if not verdict.ok and verdict.reason == "floor":      # a RAM refusal that appears once the floor cleared never halts
                         halted = {"shard": i, "reason": "disk", "detail": f"the {name} stage of shard {i + 1}/{cfg.shards} cannot start: "
                                   f"{verdict.message()}. Free space (or lower operations.min_free_gb) and run the same command again to resume"}
                         meas.decision(i, name, "halt", "disk", detail=halted["detail"], running=0)
@@ -1281,6 +1432,12 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             look_held["on"] = False
             meas.decision(None, "zmap", "resume", "campaign ended while held for lookahead", waiting_for_network=campaign.lookahead_waiting(shards), limit=lookahead)
             look_gate.update(paused=None, since=_now())
+        if space_state["reason"] == "ram":              # a RAM pause left open by a stop or an error: close it for readers
+            meas.decision(None, None, "resume", "campaign ended while held for ram", ram_min_gb=ram_min_now(), ram_need_gb=ram_min_gb)
+            if ram_hold["since"] is not None:
+                mem_gate["ram_hold_seconds"] = round(mem_gate["ram_hold_seconds"] + max(0.0, clock() - ram_hold["since"]), 1)
+            mem_gate["paused"] = None
+            state["space_gate"] = {**(state.get("space_gate") or {}), "paused": None}     # so that a restarted coordinator starts its own spell
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         if arch["job"] is not None:                    # a copy under way ends with the coordinator; the next run reuses what it wrote

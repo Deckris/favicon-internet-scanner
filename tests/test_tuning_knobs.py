@@ -4,7 +4,7 @@ import json
 import pytest
 
 from scanner.internet import campaign, pipeline
-from scanner.internet.config import (ARCHIVE_DEFAULTS, HOST_DERIVED_KEYS, MEASURE_DEFAULTS, TUNING_DEFAULTS, ConfigError, config_checksum, load_config,
+from scanner.internet.config import (ARCHIVE_DEFAULTS, HOST_DERIVED_KEYS, MEASURE_DEFAULTS, MEMORY_DEFAULTS, TUNING_DEFAULTS, ConfigError, config_checksum, load_config,
                                      shared_config_checksum)
 from tests.helpers import FakeFetcher, write_config
 from tests.test_config import _rewrite
@@ -39,7 +39,8 @@ def test_the_knobs_are_left_out_of_the_checksum_wherever_they_are_set():
     assert config_checksum(with_knobs) == EXISTING_CHECKSUM
     assert shared_config_checksum(with_knobs) == EXISTING_SHARED_CHECKSUM
     assert set(CHANGED) == set(TUNING_DEFAULTS)
-    assert set(HOST_DERIVED_KEYS["operations"]) - {"stall_minutes"} == set(TUNING_DEFAULTS) | set(MEASURE_DEFAULTS) | set(ARCHIVE_DEFAULTS)
+    assert set(HOST_DERIVED_KEYS["operations"]) - {"stall_minutes"} == (set(TUNING_DEFAULTS) | set(MEASURE_DEFAULTS) | set(ARCHIVE_DEFAULTS)
+                                                                         | set(MEMORY_DEFAULTS))
 
 
 @pytest.mark.parametrize("key", ["min_free_gb_between_shards", "min_free_mib", "egress_check_seconds"])
@@ -65,7 +66,7 @@ def test_changed_knobs_keep_the_checksum_and_take_effect(tmp_path):
 
 
 @pytest.mark.parametrize("key, value", [
-    ("favicon_fetch_max", 0), ("favicon_fetch_max", "two"), ("lookahead_shards", -1), ("min_free_gb", -1),
+    ("favicon_fetch_max", -1), ("favicon_fetch_max", 65), ("favicon_fetch_max", "two"), ("lookahead_shards", -1), ("min_free_gb", -1),
     ("min_free_gb", True), ("min_free_gb", "60"),
     ("network_hang_minutes", -5), ("favicon_hang_minutes", 1.5), ("hang_ignores_limiter_outage", "yes"),
     ("memory_kill_restarts", -1), ("hung_stage_restarts", True),

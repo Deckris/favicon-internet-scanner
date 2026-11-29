@@ -350,3 +350,21 @@ def test_prefetch_missing_file_is_not_an_error(tmp_path):
     s.close()
     s.delete()
     assert s.prefetch(meminfo=lambda: 1 << 40)[0] == 0
+
+
+def test_the_page_cache_follows_the_environment(tmp_path, monkeypatch):
+    def cache_size(path):
+        s = ShardStore(path)
+        try:
+            return s._db.execute("PRAGMA cache_size").fetchone()[0]
+        finally:
+            s.close()
+
+    monkeypatch.delenv("SCANNER_STORE_CACHE_MIB", raising=False)
+    assert cache_size(tmp_path / "a" / "facts.sqlite") == -16 * 1024
+    monkeypatch.setenv("SCANNER_STORE_CACHE_MIB", "256")
+    assert cache_size(tmp_path / "b" / "facts.sqlite") == -256 * 1024
+    monkeypatch.setenv("SCANNER_STORE_CACHE_MIB", "1")
+    assert cache_size(tmp_path / "c" / "facts.sqlite") == -16 * 1024
+    monkeypatch.setenv("SCANNER_STORE_CACHE_MIB", "lots")
+    assert cache_size(tmp_path / "d" / "facts.sqlite") == -16 * 1024

@@ -35,6 +35,15 @@ from scanner.internet.tls import TlsResult
 from scanner.zdns_runner import Resolution
 
 _IN_CHUNK = 400          # host parameters per IN (...) query; the oldest SQLite builds allow 999
+_CACHE_MIB_DEFAULT = 16  # SCANNER_STORE_CACHE_MIB: SQLite page cache per open store, in MiB (16 to 16384)
+
+
+def _cache_mib() -> int:
+    """The page cache of a store in MiB: ``SCANNER_STORE_CACHE_MIB`` clamped to 16..16384, else the default."""
+    try:
+        return min(16384, max(16, int(os.environ["SCANNER_STORE_CACHE_MIB"])))
+    except (KeyError, ValueError):
+        return _CACHE_MIB_DEFAULT
 
 
 # ------------------------------------------------------------------ codecs
@@ -243,7 +252,7 @@ class ShardStore:
         self._db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None, timeout=30)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
-        self._db.execute("PRAGMA cache_size=-16384")
+        self._db.execute("PRAGMA cache_size=-%d" % (_cache_mib() * 1024))
         self._db.execute("PRAGMA temp_store=FILE")
         self._db.executescript(_SCHEMA)
         if "seen_at" not in {r[1] for r in self._db.execute("PRAGMA table_info(synack)")}:

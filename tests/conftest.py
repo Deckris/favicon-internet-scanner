@@ -28,3 +28,14 @@ def fixed_context_clock(monkeypatch):
     real = favicon._fetched_at
     monkeypatch.setattr(favicon, "now_iso", lambda: "2026-10-04T18:00:00+00:00")
     monkeypatch.setattr(favicon, "_fetched_at", lambda stamp: real(stamp) if stamp else 1_800_000_000.0)
+
+
+@pytest.fixture(autouse=True)
+def no_host_memory_reading(monkeypatch):
+    """The RAM check of a favicon start must not depend on how much memory the machine running the tests has free.
+
+    A coordinator that is given the real /proc (and not a fake tree) reads no MemAvailable; tests of the check give their own proc_root.
+    """
+    from scanner.internet import campaign
+    real = campaign.read_mem_available_kb
+    monkeypatch.setattr(campaign, "read_mem_available_kb", lambda root: None if str(root) == "/proc" else real(root))

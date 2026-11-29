@@ -356,3 +356,24 @@ def test_a_stream_that_cannot_be_written_does_not_stop_the_campaign(tmp_path):
     counters = state_of(cfg)["measure"]
     assert counters["attempts"]["rows"] == 0 and counters["attempts"]["write_errors"] > 0
     assert counters["coord_state"]["rows"] > 0
+
+
+def test_every_capacity_row_carries_the_one_minute_load_average(tmp_path):
+    usage = lambda p: SimpleNamespace(total=1000, used=400, free=600)     # noqa: E731
+    (tmp_path / "proc").mkdir()
+    (tmp_path / "proc" / "loadavg").write_text("14.52 12.10 9.00 5/700 12345\n", encoding="ascii")
+    state = {"shard_states": {"0": {"status": "running", "stages": {"zmap": {"status": "done"}, "network": {"status": "running"}, "favicon": {"status": "pending"}}}}}
+    m, _ = make(tmp_path, mounts={"output": tmp_path}, usage=usage)
+    m.poll({}, state)
+    got = rows(tmp_path / "campaign" / "capacity_5min.csv")
+    assert got and {r["loadavg_1min"] for r in got} == {"14.52"}
+    assert measure.COLUMNS["capacity_5min"][-1] == "loadavg_1min"
+
+
+def test_a_missing_loadavg_leaves_the_column_empty_and_does_not_count_as_a_read_error(tmp_path):
+    usage = lambda p: SimpleNamespace(total=1000, used=400, free=600)     # noqa: E731
+    m, _ = make(tmp_path, mounts={"output": tmp_path}, usage=usage)
+    m.poll({}, {"shard_states": {}})
+    got = rows(tmp_path / "campaign" / "capacity_5min.csv")
+    assert got and all(r["loadavg_1min"] == "" for r in got)
+    assert m.counters()["capacity_5min"]["read_errors"] == 0
