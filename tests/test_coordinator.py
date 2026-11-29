@@ -171,7 +171,7 @@ def test_failed_attempt_is_retried_and_a_killed_child_returns_to_pending(tmp_pat
     assert result["complete"]
     assert cluster.events.count(("start", "network", 1)) == 3
     st = state_of(cfg)["shard_states"]["1"]["stages"]["network"]
-    assert st["status"] == "done" and st["attempts"] == 2
+    assert st["status"] == "done" and st["attempts"] == 1 and st["memory_restarts"] == 1      # the kill was free, the exit 1 was not
 
 
 def test_retries_are_capped_and_the_campaign_stops(tmp_path):

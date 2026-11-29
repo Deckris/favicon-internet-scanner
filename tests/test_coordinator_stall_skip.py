@@ -337,7 +337,8 @@ def test_a_stalled_manifest_without_exit_five_counts_as_an_attempt(tmp_path, rc)
     cfg = make_cfg(tmp_path, shards=2)
     out = go(cfg, Sim(cfg, {("network", 0): (rc, "stalled")}), tmp_path)
     assert out.stop["reason"] == "crashed"
-    assert out.starts("network", 0) == 3
+    free_restarts = 3 if rc == -9 else 0        # a stage ended by signal 9 is restarted without using an attempt, three times per shard
+    assert out.starts("network", 0) == 3 + free_restarts
     st = out.stage(0, "network")
     assert st["attempts"] == 3 and st.get("stalls", 0) == 0
 

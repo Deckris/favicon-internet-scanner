@@ -30,6 +30,11 @@ A network or favicon stage that shows no sign of life for long (``watchdog.py``,
 ``hang_ignores_limiter_outage``) is ended and started again without using an attempt, ``hung_stage_restarts`` times per shard
 (the sum of ``hang_restarts`` over its stage records); a hang after that is an ordinary failed attempt.
 
+A worker that the system ended with signal 9 (return code -9, as after a memory-limit kill) is also started again without using an attempt,
+``memory_kill_restarts`` times per shard (the sum of ``memory_restarts`` over its stage records); after that a -9 is an ordinary failed
+attempt. Signal 9 cannot be told from a manual kill, so every such restart is counted, logged and recorded with the cause ``memory``.
+Not mapped: a worker the coordinator is stopping, a worker the watchdog ended, and every other signal (including -15 and -10).
+
 A ZMap sweep unit that is lost after the zmap stage was marked done (missing from the fact store, or reported by the network
 worker with ``EXIT_ZMAP_MISSING``) sends the shard back to a pending zmap stage. The sweep then repeats only the missing
 units, because the finished ones are kept in the store. Such a return is counted in ``resweeps`` and capped at ``max_attempts``.
@@ -468,7 +473,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             if st["status"] == "failed":
                 if retry_failed:
                     log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: failed earlier ({st.get('error')}); trying again with fresh attempts")
-                    st.update(status="pending", attempts=0, stalls=0, owner_pid=None, stop_reason=None, limiter_parks=0, not_before=None, hang_restarts=0)
+                    st.update(status="pending", attempts=0, stalls=0, owner_pid=None, stop_reason=None, limiter_parks=0, not_before=None, hang_restarts=0, memory_restarts=0)
                 elif skip_failed and st.get("stop_reason") in (None, "crashed"):
                     skipped_failed.append({"shard": i, "stage": name, "detail": str(st.get("error"))})
                     log(f"[coordinator] shard {i + 1}/{cfg.shards} {name}: failed earlier ({st.get('error')}); skipped, the other shards go on")
@@ -504,6 +509,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         meas.orphan_attempt(i, name, attempt_no)
     tuning = getattr(cfg, "tuning", None)
     hang_cap = getattr(tuning, "hung_stage_restarts", 3)
+    memory_cap = getattr(tuning, "memory_kill_restarts", 3)
     dog = watchdog_mod.Watchdog(network_minutes=getattr(tuning, "network_hang_minutes", 20), favicon_minutes=getattr(tuning, "favicon_hang_minutes", 120),
                                 ignore_limiter_outage=getattr(tuning, "hang_ignores_limiter_outage", True), proc_root=proc_root, clock=clock)
     dog_probe: dict[str, Any] = {"at": float("-inf"), "problem": None}
@@ -573,6 +579,15 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         meas.decision(job.shard, job.stage, "settle", f"worker ended with {rc}", status=st["status"], counted=st["attempts"] > before,
                       attempts=st["attempts"], parks=st.get("limiter_parks", 0), not_before=st.get("not_before"))
 
+    def memory_kills(job: _Job, rc: int) -> int | None:
+        """The shard's memory restarts so far when this end earns a free one, else None.
+
+        Not a stop by the coordinator, not a watchdog kill, and the shard's cap is not used up."""
+        if rc != -9 or job.hung or stopping is not None:
+            return None
+        kills = sum(s.get("memory_restarts", 0) for s in shards[job.shard]["stages"].values())
+        return kills if kills < memory_cap else None
+
     def _settle(job: _Job, rc: int, manifest: dict[str, Any]) -> None:
         nonlocal halted, dirty, stopping
         i, name = job.shard, job.stage
@@ -616,6 +631,14 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             entry["status"] = derive_status(entry["stages"])
             log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} was restarted after it froze; not counted "
                 f"(hang restart {hangs + 1}/{hang_cap} of this shard)")
+            return
+        kills = memory_kills(job, rc)
+        if kills is not None:
+            meas.set_cause(i, name, "memory")
+            st.update(status="pending", memory_restarts=st.get("memory_restarts", 0) + 1, error="the stage was ended by signal 9 and started again")
+            entry["status"] = derive_status(entry["stages"])
+            log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} was killed by signal 9 (possibly by the memory limit); not counted "
+                f"(memory restart {kills + 1}/{memory_cap} of this shard)")
             return
         if rc == EXIT_RECYCLE or (stopping is not None and rc != 0):
             st.update(status="pending")

@@ -312,8 +312,8 @@ def test_a_campaign_writes_the_streams_into_the_campaign_directory_only(tmp_path
     att = rows(cdir / "attempts.csv")
     assert len(att) == 9 + 2 and {r["stage"] for r in att} == {"zmap", "network", "favicon"}
     bad = [r for r in att if r["shard"] == "1" and r["stage"] == "network"]
-    assert [(r["exit_code"], r["signal"], r["counted"], r["result"]) for r in bad] == [("", "9", "yes", "retry"), ("1", "", "yes", "retry"), ("0", "", "no", "ok")]
-    assert [r["attempt_no"] for r in bad] == ["1", "2", "3"] and [r["run_no"] for r in bad] == ["1", "2", "3"]
+    assert [(r["exit_code"], r["signal"], r["counted"], r["result"]) for r in bad] == [("", "9", "no", "not_counted"), ("1", "", "yes", "retry"), ("0", "", "no", "ok")]
+    assert [r["attempt_no"] for r in bad] == ["1", "1", "2"] and [r["run_no"] for r in bad] == ["1", "2", "3"]
     dec = rows(cdir / "decisions.csv")
     assert {r["decision"] for r in dec} >= {"start", "settle"} and all(r["reason"] for r in dec)
     states = (cdir / "coord_state.jsonl").read_text(encoding="utf-8").splitlines()
