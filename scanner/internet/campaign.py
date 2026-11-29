@@ -29,6 +29,8 @@ from typing import Any, Callable
 
 from scanner.internet import archive as archive_mod
 from scanner.internet import outputs, pipeline
+from scanner.internet.config import (SPACE_FAVICON_PEAK_GB, SPACE_FINISHED_MAX_GB, SPACE_NETWORK_DONE_GB,
+                                     SPACE_SIZE_REFRESH_SECONDS, SPACE_ZMAP_ONLY_GB)
 from scanner.internet.preflight import PreflightFailed
 
 MERGE_DICTS = ("counts", "protocol_by_endpoint", "tls_outcome_by_endpoint", "final_hostname_status_by_row", "dns_status_by_row",
@@ -267,6 +269,171 @@ def disk_shortfall(cfg: Any, state: dict[str, Any]) -> str | None:
             f"{(wanted - free) / GIB:.1f} GB short. Free space and run the same command again to resume")
 
 
+def _nearest_existing(path: Any) -> Path:
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return probe
+
+
+SPACE_STAGE_GB = {"zmap": SPACE_ZMAP_ONLY_GB, "network": SPACE_NETWORK_DONE_GB, "favicon": SPACE_FAVICON_PEAK_GB}
+# Free space a start must leave on top of the floor for the later stages of the same shard: the favicon peak minus what the
+# shard holds once the started stage is done. A favicon start leaves nothing (it is the last stage).
+SPACE_HEADROOM_GB = {stage: SPACE_FAVICON_PEAK_GB - gb for stage, gb in SPACE_STAGE_GB.items()}
+SPACE_PHASE_GB = {"none": 0.0, "zmap": SPACE_ZMAP_ONLY_GB, "network": SPACE_NETWORK_DONE_GB, "network_done": SPACE_NETWORK_DONE_GB,
+                  "favicon": SPACE_FAVICON_PEAK_GB, "finished": 0.0, "archived": 0.0}
+
+
+def shard_phase(entry: dict[str, Any]) -> str:
+    """Where a decoupled shard stands on the active disk: ``none`` (nothing written yet), ``zmap`` (sweep running or done),
+    ``network`` (network stage running), ``network_done`` (waiting for, or between attempts of, its favicon stage),
+    ``favicon`` (favicon stage running), ``finished`` (waiting for the archive) or ``archived`` (source removed)."""
+    stages = entry["stages"]
+    if stages["favicon"]["status"] == "done":
+        return "archived" if entry.get("source_removed") else "finished"
+    if stages["favicon"]["status"] == "running":
+        return "favicon"
+    if stages["network"]["status"] == "done":
+        return "network_done"
+    if stages["network"]["status"] == "running":
+        return "network"
+    if stages["zmap"]["status"] in ("running", "done"):
+        return "zmap"
+    return "none"
+
+
+@dataclass(frozen=True)
+class SpaceVerdict:
+    """The answer of ``SpaceGate.admit``: may this stage start, and the numbers behind it (bytes)."""
+    ok: bool
+    free: int | None            # free bytes on the active output disk (None: could not be read, the start is refused)
+    reserved: int               # bytes the shards already on the disk may still add
+    need: int                   # bytes this start adds to that
+    floor: int
+    headroom: int               # kept free on top of the floor so that a favicon start can still follow
+    waiting_archive: int        # finished shards that have not been exported
+    waiting_bytes: int          # what they hold
+
+    def message(self) -> str:
+        if self.free is None:
+            return "the free space could not be read"
+        kept = f" plus {self.headroom / GIB:.0f} GB kept for the later stages" if self.headroom else ""
+        return (f"{self.free / GIB:.1f} GB free, {self.reserved / GIB:.1f} GB reserved for shards still growing, "
+                f"this start needs {self.need / GIB:.1f} GB, floor {self.floor / GIB:.1f} GB{kept}; "
+                f"{self.waiting_archive} finished shard(s) ({self.waiting_bytes / GIB:.1f} GB) wait for the archive")
+
+
+class SpaceGate:
+    """The free-space gate of a decoupled campaign: may a ZMap sweep, a network stage or a favicon stage start now?
+
+    One rule for every start (``operations.min_free_gb``, the floor of the disk that holds the active shards; 0 switches the gate
+    off). The real free space is read from the disk (``usage``). A start is allowed when
+
+        free - reserved - need >= floor + headroom
+
+    ``reserved`` is, for every shard that is running or waiting on the disk, what that shard may still add: its phase estimate
+    (``config.SPACE_*_GB``: sweep only 0.4, network done 12, favicon in flight up to 26; a sweep-only shard counts as holding its 0.4) minus the bytes it already holds
+    (measured with ``size_of``, at most every ``SPACE_SIZE_REFRESH_SECONDS`` for a growing shard and at most ``max_measures_per_pass`` shards
+    per pass of the loop; a size not measured yet counts as the last one measured, or 0), never below 0. So a shard is
+    counted by its real bytes once they pass the estimate, and by the estimate while it is smaller; 6 running shards are not
+    each charged 26 GB. A finished shard adds nothing (its bytes are already out of the free space) but is counted as waiting
+    for the archive, with its recorded size or ``SPACE_FINISHED_MAX_GB`` when none is recorded. The estimates are estimates:
+    a shard that outgrows its own is still held by the real free space, never by the estimate.
+
+    ``need`` is what the starting stage adds to its own shard's reservation (the estimate of the stage it starts, minus what
+    that shard already holds or is already charged).
+
+    ``headroom`` is the anti-stall rule: a start must leave room for the later stages of its own shard, on top of the floor.
+    A sweep start leaves 26 - 0.4 = 25.6 GB (a network start and then a favicon start), a network start leaves 26 - 12 = 14 GB
+    (a favicon start), a favicon start leaves nothing. So whatever sweeps and network stages take of the budget above the floor,
+    after every sweep start a network start of a waiting shard still fits, after every network start a favicon start still fits,
+    and only a favicon start (or something else filling the disk) uses that last room. A favicon stage that ends only gives room
+    back, and a waiting favicon start is looked at before a network start in every pass of the coordinator. Without the rule,
+    sweeps or network stages could take all of the budget above the floor, and the stages that free the space again (the
+    favicon stages, then the archive) could never start. What the rule cannot do is make room that does not exist: with
+    less than the floor plus the favicon peak, or with finished shards that nothing exports, no start passes and the
+    campaign ends resumable (reason ``disk``).
+    """
+
+    def __init__(self, shards: dict[int, dict[str, Any]], *, floor_gb: float, path: Any,
+                 usage: Callable[[Any], Any] = shutil.disk_usage, size_of: Callable[[Any], int] = outputs.tree_bytes,
+                 clock: Callable[[], float] = time.time, max_measures_per_pass: int | None = None) -> None:
+        self.shards, self.floor_gb, self.path = shards, float(floor_gb), Path(path)
+        self.usage, self.size_of, self.clock = usage, size_of, clock
+        self.max_measures = max_measures_per_pass          # None: no limit; else shard sizes measured between two ``begin_pass`` calls
+        self._measured = 0
+        self._sizes: dict[int, tuple[str, float, int]] = {}
+
+    def begin_pass(self) -> None:
+        """Start a pass of the coordinator loop: the budget of size measurements is renewed."""
+        self._measured = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.floor_gb > 0
+
+    def free(self) -> int | None:
+        try:
+            return int(self.usage(_nearest_existing(self.path)).free)
+        except Exception:
+            return None
+
+    def _held(self, i: int, entry: dict[str, Any], phase: str) -> int:
+        """Bytes shard ``i`` holds on the disk in ``phase``; a shard in the sweep phase is not measured (its estimate is tiny)."""
+        if phase in ("none", "archived"):
+            return 0
+        if phase == "zmap":
+            return int(SPACE_ZMAP_ONLY_GB * GIB)               # it holds about its estimate: not measured, not reserved twice
+        if phase == "finished":
+            return int(entry.get("disk_bytes") or 0)
+        now, cached = self.clock(), self._sizes.get(i)
+        if cached and cached[0] == phase and (phase == "network_done" or 0 <= now - cached[1] < SPACE_SIZE_REFRESH_SECONDS):
+            return cached[2]
+        if self.max_measures is not None and self._measured >= self.max_measures:
+            return cached[2] if cached else 0              # measured in a later pass; until then too little held means too much reserved
+        self._measured += 1
+        try:
+            value = int(self.size_of(Path(entry["run_dir"])))
+        except Exception:
+            value = cached[2] if cached else 0
+        self._sizes[i] = (phase, now, value)
+        return value
+
+    def _growth(self, i: int, entry: dict[str, Any], phase: str, estimate_gb: float) -> int:
+        return max(0, int(estimate_gb * GIB) - self._held(i, entry, phase))
+
+    def waiting(self) -> tuple[int, int]:
+        """Number and bytes of finished shards that are still on the disk and not exported."""
+        n = total = 0
+        for entry in self.shards.values():
+            if shard_phase(entry) == "finished" and not entry.get("archived_to"):
+                n += 1
+                total += int(entry.get("disk_bytes") or 0) or int(SPACE_FINISHED_MAX_GB * GIB)
+        return n, total
+
+    def reserved(self) -> int:
+        total = 0
+        for i, entry in self.shards.items():
+            phase = shard_phase(entry)
+            total += self._growth(i, entry, phase, SPACE_PHASE_GB[phase])
+        return total
+
+    def admit(self, i: int, stage: str) -> SpaceVerdict:
+        floor, free = int(self.floor_gb * GIB), self.free()
+        n, nbytes = self.waiting()
+        headroom = int(SPACE_HEADROOM_GB[stage] * GIB)
+        if not self.enabled:
+            return SpaceVerdict(True, free, 0, 0, floor, headroom, n, nbytes)
+        if free is None:                                    # a disk that cannot be read is not known to have room
+            return SpaceVerdict(False, None, 0, 0, floor, headroom, n, nbytes)
+        entry = self.shards[i]
+        phase = shard_phase(entry)
+        now_gb = SPACE_PHASE_GB[phase]
+        need = self._growth(i, entry, phase, max(now_gb, SPACE_STAGE_GB[stage])) - self._growth(i, entry, phase, now_gb)
+        reserved = self.reserved()
+        return SpaceVerdict(free - reserved - need >= floor + headroom, free, reserved, max(need, 0), floor, headroom, n, nbytes)
+
+
 def _low_disk(cfg: Any, state: dict[str, Any], archive: ArchivePolicy) -> bool:
     if archive.free_gb_below is None:
         return disk_shortfall(cfg, state) is not None
@@ -279,25 +446,50 @@ def _low_disk(cfg: Any, state: dict[str, Any], archive: ArchivePolicy) -> bool:
         return False
 
 
-def archive_finished(cfg: Any, state: dict[str, Any], archive: ArchivePolicy, log: Callable[[str], None]) -> None:
+def archive_candidates(state: dict[str, Any]) -> list[int]:
+    """Shards that finished and have not been exported yet (oldest first), whose run directory is still there."""
+    out = []
+    for key in sorted(state["shard_states"], key=int):
+        entry = state["shard_states"][key]
+        if entry.get("status") == "complete" and not entry.get("archived_to") and entry.get("run_dir") and Path(entry["run_dir"]).is_dir():
+            out.append(int(key))
+    return out
+
+
+def archive_finished(cfg: Any, state: dict[str, Any], archive: ArchivePolicy, log: Callable[[str], None], *,
+                     low: Callable[[], bool] | None = None, only: set[int] | None = None,
+                     on_move: Callable[[int, Path, str, int | None, float], None] | None = None,
+                     on_fail: Callable[[int, BaseException], None] | None = None,
+                     clock: Callable[[], float] = time.monotonic) -> None:
     """While the output disk is low, export finished shards (oldest first) to ``archive.dest``.
 
     A shard stays ``complete`` in the state and gains ``archived_to``; with ``remove_source`` its files leave the disk
     once the copy has been verified. A shard that fails verification is left alone and logged, and the next one is tried.
+
+    ``low`` replaces the default test of "the disk is low" (a callable asked before each shard); ``only`` limits the pass to
+    those shard numbers. ``on_move(shard, run_dir, destination, bytes, seconds)`` is called after each export and
+    ``on_fail(shard, error)`` after each failed one, so a caller can record the time of each move on its own clock.
     """
     for key in sorted(state["shard_states"], key=int):
-        if not _low_disk(cfg, state, archive):
+        if only is not None and int(key) not in only:
+            continue
+        if not (low() if low is not None else _low_disk(cfg, state, archive)):
             return
         entry = state["shard_states"][key]
         if entry.get("status") != "complete" or entry.get("archived_to") or not entry.get("run_dir") or not Path(entry["run_dir"]).is_dir():
             continue
+        started = clock()
         try:
             result = archive_mod.export_shard(Path(entry["run_dir"]), archive.dest, remove_source=archive.remove_source, log=log)
         except Exception as exc:                       # nothing was removed; the campaign goes on with the next candidate
             log(f"[campaign] could not export shard {int(key) + 1}/{cfg.shards}: {type(exc).__name__}: {exc}")
+            if on_fail is not None:
+                on_fail(int(key), exc)
             continue
         entry.update(archived_to=result["destination"], archived_at=datetime.now(UTC).isoformat(), source_removed=bool(result["removed_source"]))
         _write_json(campaign_dir(cfg) / "campaign.json", state, compact=True)
+        if on_move is not None:
+            on_move(int(key), Path(entry["run_dir"]), result["destination"], result.get("bytes"), max(clock() - started, 0.0))
 
 
 def record_archived(cfg: Any, run_dir: Path, result: dict[str, Any]) -> bool:

@@ -655,7 +655,12 @@ def test_kill_tree_reaches_a_child_in_its_own_session(tmp_path):
         coordinator._kill_tree(worker)
         worker.wait(timeout=10)
         for _ in range(100):
-            if coordinator.process_identity(child) is None or Path(f"/proc/{child}/stat").read_text().split(")")[1].split()[0] == "Z":
+            if coordinator.process_identity(child) is None:
+                break
+            try:
+                if Path(f"/proc/{child}/stat").read_text().split(")")[1].split()[0] == "Z":
+                    break
+            except OSError:                                  # reaped between the two reads: gone
                 break
             time.sleep(0.1)
         else:

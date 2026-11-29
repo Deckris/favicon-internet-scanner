@@ -143,7 +143,7 @@ def sha256_file(path: Path) -> str:
 TUNING_DEFAULTS: dict[str, Any] = {
     "favicon_fetch_max": 2,                  # favicon stages in their fetch phase at once
     "lookahead_shards": 6,                   # shards ZMap may finish ahead of the network stages
-    "min_free_gb": 60,                       # free space (GB) the active output disk keeps
+    "min_free_gb": 60,                       # free space (GB) the active output disk keeps; no decoupled start passes below it (0 = off)
     "network_hang_minutes": 20,              # a network stage with no output, sockets or CPU this long counts as hung (0 = off)
     "favicon_hang_minutes": 120,             # a favicon stage with no output or disk activity this long counts as hung (0 = off)
     "hang_ignores_limiter_outage": True,     # no hang is declared while the limiter is down
@@ -151,6 +151,20 @@ TUNING_DEFAULTS: dict[str, Any] = {
     "hung_stage_restarts": 3,                # restarts per shard after a hang that do not use an attempt
 }
 TUNING_KEYS = tuple(TUNING_DEFAULTS)
+
+# Space the free-space gate of a decoupled campaign (campaign.SpaceGate) expects a shard to hold on the active output
+# disk, by phase, in GB. These are estimates, not measurements and not guarantees: the real
+# free space is always read from the disk, and the estimate only says how much more a shard that is still growing may
+# take. They are module constants and not operations.* knobs on purpose: a knob would be recorded in every shard manifest
+# (the tuning block) and would change the golden manifests.
+SPACE_ZMAP_ONLY_GB = 0.4                    # sweep done, waiting for its network stage
+SPACE_NETWORK_DONE_GB = 12.0                # fact store after the network stage, waiting for a favicon slot
+SPACE_FAVICON_PEAK_GB = 26.0                # favicon stage in flight, an estimate of its store, spool and temporary files
+SPACE_FINISHED_MIN_GB = 4.0                 # a finished shard after compaction, estimated lower size
+SPACE_FINISHED_MAX_GB = 11.0                # a finished shard after compaction, estimated upper size; used when its size is not known
+SPACE_SIZE_REFRESH_SECONDS = 120.0          # a growing shard's size is measured again no sooner than this
+ARCHIVE_RETRY_SECONDS = 300.0               # a failed archive is tried again no sooner than this
+ARCHIVE_ALERT_FAILURES = 3                  # consecutive failed retries of one shard before an ALERT line is written
 
 # One switch per coordinator measurement stream (see ``measure.py``). They only decide which files the coordinator writes
 # into the campaign directory, so like the tuning knobs they stay out of the checksum and of the stored config.

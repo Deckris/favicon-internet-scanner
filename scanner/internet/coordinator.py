@@ -35,6 +35,19 @@ A worker that the system ended with signal 9 (return code -9, as after a memory-
 attempt. Signal 9 cannot be told from a manual kill, so every such restart is counted, logged and recorded with the cause ``memory``.
 Not mapped: a worker the coordinator is stopping, a worker the watchdog ended, and every other signal (including -15 and -10).
 
+Every start (sweep, network stage, favicon stage) passes the free-space gate first (``campaign.SpaceGate``, floor ``operations.min_free_gb``,
+default 60 GB; 0 switches it off). The floor is the one that counts for the disk holding the active shards: the output root. It is a
+start gate for the decoupled coordinator only. ``operations.min_free_gb_between_shards`` stays what it was, the older floor checked before a
+sweep starts (and by the sequential and overlapped campaigns); when it is set, a sweep must pass both checks, so the larger requirement
+wins. ``operations.min_free_mib`` is neither: it stops a stage that is already running when the disk is nearly full, far below the floor.
+The gate reserves by phase estimates minus the bytes a shard already holds (``config.SPACE_*_GB``) and leaves room for the later stages of
+the shard it starts (the anti-stall rule, see ``campaign.SpaceGate``). A start that is refused stays pending and uses no attempt; the
+refusal is a ``pause`` row in ``decisions.csv`` and a log line, and the matching ``resume`` row follows when starts are admitted again.
+With ``--archive-to`` the coordinator exports finished shards (oldest first, inside its loop) while a start is held back, and an export
+that fails pauses every start (reason ``archive_failed``) until a retry, every ``ARCHIVE_RETRY_SECONDS``, works; running stages are never
+interrupted by a pause. With nothing running, nothing to export and the floor still holding the next start back, the campaign ends
+resumable with reason ``disk``.
+
 A ZMap sweep unit that is lost after the zmap stage was marked done (missing from the fact store, or reported by the network
 worker with ``EXIT_ZMAP_MISSING``) sends the shard back to a pending zmap stage. The sweep then repeats only the missing
 units, because the finished ones are kept in the store. Such a return is counted in ``resweeps`` and capped at ``max_attempts``.
@@ -45,6 +58,7 @@ import contextlib
 from dataclasses import replace
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,9 +71,11 @@ from typing import Any, Callable
 
 from scanner.internet import campaign
 from scanner.internet import measure as measure_mod
+from scanner.internet import outputs
 from scanner.internet import preflight as pre
 from scanner.internet import resume as resume_mod
 from scanner.internet import watchdog as watchdog_mod
+from scanner.internet.config import ARCHIVE_ALERT_FAILURES, ARCHIVE_RETRY_SECONDS
 
 try:
     import fcntl
@@ -422,7 +438,8 @@ def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, lo
                   allow_per_process_limits: bool = False, skip_failed: bool = False,
                   limiter_probe: Callable[[Any], str | None] | None = None,
                   clock: Callable[[], float] = time.time, proc_root: Path | str = "/proc",
-                  sys_root: Path | str = "/sys") -> dict[str, Any]:
+                  sys_root: Path | str = "/sys", disk_usage: Callable[[Any], Any] = shutil.disk_usage,
+                  size_of: Callable[[Any], int] = outputs.tree_bytes) -> dict[str, Any]:
     """Run the campaign with decoupled stages; returns the same result record as the other campaign modes.
 
     ``retry_failed`` gives stages that failed in an earlier run fresh attempts (and a fresh count of limiter parks); without it
@@ -442,7 +459,7 @@ def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, lo
         return _coordinate(cfg, span, Path(config_path), confirm, log, network_workers, favicon_workers, archive,
                            spawn or _spawn_process, tick, sleep, alive, egress or (lambda c: pre.current_egress(c)), max_attempts,
                            retry_failed, zmap_lock_path(cfg, zmap_lock), tuple(worker_args), skip_failed, limiter_probe, clock,
-                           proc_root, sys_root)
+                           proc_root, sys_root, disk_usage, size_of)
     finally:
         lock.unlink(missing_ok=True)
 
@@ -452,7 +469,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 alive: Callable[[int | None], bool], egress: Callable[[Any], str | None], max_attempts: int,
                 retry_failed: bool, lock_path: Path, worker_args: tuple[str, ...], skip_failed: bool = False,
                 limiter_probe: Callable[[Any], str | None] | None = None, clock: Callable[[], float] = time.time,
-                proc_root: Path | str = "/proc", sys_root: Path | str = "/sys") -> dict[str, Any]:
+                proc_root: Path | str = "/proc", sys_root: Path | str = "/sys", disk_usage: Callable[[Any], Any] = shutil.disk_usage,
+                size_of: Callable[[Any], int] = outputs.tree_bytes) -> dict[str, Any]:
     cdir = campaign.campaign_dir(cfg)
     cdir.mkdir(parents=True, exist_ok=True)
     path = cdir / "campaign.json"
@@ -514,6 +532,12 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                                 ignore_limiter_outage=getattr(tuning, "hang_ignores_limiter_outage", True), proc_root=proc_root, clock=clock)
     dog_probe: dict[str, Any] = {"at": float("-inf"), "problem": None}
     dog_failed = False
+    space = campaign.SpaceGate(shards, floor_gb=getattr(tuning, "min_free_gb", 60), path=cfg.output_dir, usage=disk_usage, size_of=size_of,
+                               clock=clock, max_measures_per_pass=1)
+    archive_fault: dict[int, dict[str, Any]] = {}      # shard -> failures, last error, retry_at: exports that failed and are tried again
+    space_hold: dict[str, Any] = {"reason": None, "start": None, "verdict": None}     # what held a start back in this pass of the loop
+    space_state: dict[str, Any] = {"reason": (state.get("space_gate") or {}).get("paused")}     # the pause in force: None, "floor" or "archive_failed"
+    space_pass_exports = {"n": 0}                       # exports and failed exports in this pass of the loop: one per pass
 
     jobs: dict[tuple[int, str], _Job] = {}
     stopping: dict[str, Any] | None = None        # hard stop: children are asked to end, nothing starts
@@ -813,6 +837,87 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     def count(name: str) -> int:
         return sum(1 for (_, n) in jobs if n == name)
 
+    def hold(reason: str, i: int, name: str, verdict: Any) -> None:
+        if space_hold["reason"] is None:
+            space_hold.update(reason=reason, start=(i, name), verdict=verdict)
+
+    def admit(i: int, name: str) -> bool:
+        """The free-space gate for the start of ``name`` on shard ``i`` (see ``campaign.SpaceGate``). While an export has failed
+        and not yet recovered nothing starts either. A refusal consumes no attempt: the stage stays pending."""
+        if archive_fault:
+            hold("archive_failed", i, name, None)
+            return False
+        verdict = space.admit(i, name)
+        if not verdict.ok:
+            hold("floor", i, name, verdict)
+        return verdict.ok
+
+    def export_failed(key: int, exc: BaseException) -> None:
+        space_pass_exports["n"] += 1
+        fault = archive_fault.setdefault(key, {"failures": 0, "alerted": False})
+        fault.update(failures=fault["failures"] + 1, error=f"{type(exc).__name__}: {exc}"[:300], retry_at=clock() + ARCHIVE_RETRY_SECONDS)
+        entry = state["shard_states"].get(str(key), {})
+        meas.move(key, "archive", entry.get("run_dir"), archive.dest, None, None, "failed", fault["error"])
+        meas.decision(key, None, "archive_failed", fault["error"], failures=fault["failures"], retry_in_seconds=ARCHIVE_RETRY_SECONDS)
+        log(f"[coordinator] the archive of shard {key + 1}/{cfg.shards} failed ({fault['error']}); no stage starts until it works "
+            f"(try {fault['failures']}, next try in {ARCHIVE_RETRY_SECONDS:.0f} s)")
+        if fault["failures"] >= ARCHIVE_ALERT_FAILURES and not fault["alerted"]:
+            fault["alerted"] = True
+            write_alert(f"the archive of shard {key + 1}/{cfg.shards} failed {fault['failures']} times in a row ({fault['error']}); "
+                        "no stage starts while it fails")
+
+    def exported(key: int, run_dir: Path, destination: str, nbytes: int | None, seconds: float) -> None:
+        nonlocal dirty
+        dirty = True
+        space_pass_exports["n"] += 1
+        archive_fault.pop(key, None)
+        meas.move(key, "archive", str(run_dir), destination, nbytes, seconds, "done",
+                  "source removed" if archive.remove_source else "source kept")
+
+    def archive_needed() -> bool:
+        """Is the disk short for a start that was held back (or, with ``--archive-when-free-gb-below``, below that line)?"""
+        if space.enabled and space_hold["start"] is not None and not space.admit(*space_hold["start"]).ok:
+            return True
+        return campaign._low_disk(cfg, state, archive)          # the older between-shards floor, or the --archive-when-free-gb-below line
+
+    def space_pass() -> None:
+        """Export finished shards while a start is held back for space, try failed exports again when due, and record each
+        pause and resume of the starts (decisions.csv and a log line)."""
+        nonlocal dirty
+        space_pass_exports["n"] = 0
+        one = lambda: space_pass_exports["n"] == 0              # noqa: E731  one export per pass: the loop must poll, beat and watch in between
+        if archive is not None:
+            due = {k for k, f in archive_fault.items() if f["retry_at"] <= clock()}
+            if due:
+                before = set(archive_fault)
+                campaign.archive_finished(cfg, state, archive, log, low=one, only=due, on_move=exported, on_fail=export_failed, clock=clock)
+                for key in due & before:                 # gone from the candidates (exported by hand, directory removed): nothing to retry
+                    if key in archive_fault and archive_fault[key]["retry_at"] <= clock():
+                        archive_fault.pop(key)
+            elif not archive_fault and archive_needed():
+                campaign.archive_finished(cfg, state, archive, log, low=lambda: one() and archive_needed(), on_move=exported, on_fail=export_failed, clock=clock)
+        reason = "archive_failed" if archive_fault else space_hold["reason"]
+        if reason == space_state["reason"]:
+            return
+        previous, space_state["reason"] = space_state["reason"], reason
+        i, name = space_hold["start"] or (None, None)
+        free, waiting = space.free(), space.waiting()
+        inputs = {"free_gb": None if free is None else round(free / campaign.GIB, 1),
+                  "reserved_gb": round(space.reserved() / campaign.GIB, 1) if space.enabled else 0.0, "floor_gb": space.floor_gb,
+                  "waiting_archive": waiting[0], "waiting_gb": round(waiting[1] / campaign.GIB, 1)}
+        dirty = True
+        if reason:
+            verdict = space_hold["verdict"]
+            text = (verdict.message() if reason == "floor" and verdict is not None
+                    else "; ".join(f"shard {k + 1}: {f['error']}" for k, f in sorted(archive_fault.items())) or "an export failed")
+            log(f"[coordinator] no stage starts for now ({reason}): {text}")
+            meas.decision(i, name, "pause", reason, **inputs)
+            state["space_gate"] = {"paused": reason, "since": _now(), **inputs}
+        else:
+            log(f"[coordinator] starts resume (they were held for {previous})")
+            meas.decision(None, None, "resume", f"was held for {previous}", **inputs)
+            state["space_gate"] = {"paused": None, "since": _now(), **inputs}
+
     def pending(name: str, needs: str | None) -> list[int]:
         wall = clock()
         latest = wall + max(LIMITER_COOLDOWNS)
@@ -851,6 +956,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 dirty = True
             blocked_zmap: str | None = None
             nxt: list[int] = []
+            space.begin_pass()
+            space_hold.update(reason=None, start=None, verdict=None)
             if stopping is None and halted is None:
                 for name, limit, needs in (("favicon", f_workers, "network"), ("network", n_workers, "zmap")):
                     for i in pending(name, needs):
@@ -859,7 +966,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                         if name == "network" and sweeps_lost(i):
                             reopen_zmap(i, "sweep units are missing from the fact store")
                             continue
-                        if not limiter_ready():
+                        if not limiter_ready() or not admit(i, name):
                             break
                         start(i, name)
                 nxt = pending("zmap", None)
@@ -870,17 +977,13 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                         blocked_zmap = "disk"
                         note("disk", f"not starting the sweep of shard {nxt[0] + 1}/{cfg.shards}: {short}")
                         disk_detail = short
-                    elif limiter_ready():
+                    elif limiter_ready() and admit(nxt[0], "zmap"):
                         lock_fd = _try_zmap_lock(lock_path)       # first: while an earlier sweep runs there is nothing to look up
                         if lock_fd is False:
                             note("lock", f"{lock_path} is held by a sweep that is still running; waiting for it to end")
                         else:
                             notes.discard("lock")
                             try:
-                                if archive is not None:
-                                    moved_before, moved_at = meas.archived_marks(state), clock()
-                                    campaign.archive_finished(cfg, state, archive, log)
-                                    meas.archive_moves(state, moved_before, moved_at)
                                 seen = egress(cfg)
                                 if seen is None:
                                     egress_unknown += 1
@@ -896,10 +999,11 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                                 if isinstance(lock_fd, int):
                                     os.close(lock_fd)          # a started worker (and ZMap) holds the lock from here on
             if stopping is None and halted is None:
+                space_pass()
                 meas.decision_if_changed("blocked", blocked_zmap, nxt[0] if blocked_zmap and nxt else None, "zmap",
                                          "hold_sweep" if blocked_zmap else "release_sweep", blocked_zmap or "no hold",
                                          detail=disk_detail if blocked_zmap == "disk" else None)
-            meas.coord_state(shards, jobs, stopping, halted, blocked_zmap, probe["problem"] is not None)
+            meas.coord_state(shards, jobs, stopping, halted, blocked_zmap or space_state["reason"], probe["problem"] is not None)
             if dirty:
                 state["measure"] = meas.counters()
                 campaign._write_json(path, state, compact=True)
@@ -909,7 +1013,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                     break
                 if all(e["stages"]["favicon"]["status"] == "done" for e in shards.values()):
                     break
-                if blocked_zmap is not None and not any(
+                if blocked_zmap is not None and not (archive is not None and (archive_fault or space_pass_exports["n"] or campaign.archive_candidates(state))) and not any(
                         st["status"] == "pending" and (st.get("not_before") or 0) > clock()
                         for e in shards.values() for st in e["stages"].values()):
                     # nothing else is running and the sweeps are held back: report why and end resumable
@@ -924,6 +1028,19 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                               "detail": f"{len(skipped_failed)} stage(s) failed and were skipped: "
                                         + "; ".join(f"{f['stage']} of shard {f['shard']}" for f in skipped_failed)[:300]}
                     break
+                if (space_hold["reason"] == "floor" and not archive_fault and not space_pass_exports["n"]
+                        and not (archive is not None and campaign.archive_candidates(state))
+                        and not any(st["status"] == "pending" and (st.get("not_before") or 0) > clock()
+                                    for e in shards.values() for st in e["stages"].values())):
+                    # nothing is running, nothing can be exported and the floor still holds the next start back: end resumable
+                    i, name = space_hold["start"]
+                    verdict = space.admit(i, name)              # looked at again: an export in this pass may have made room
+                    if not verdict.ok:
+                        halted = {"shard": i, "reason": "disk", "detail": f"the {name} stage of shard {i + 1}/{cfg.shards} cannot start: "
+                                  f"{verdict.message()}. Free space (or lower operations.min_free_gb) and run the same command again to resume"}
+                        meas.decision(i, name, "halt", "disk", detail=halted["detail"], running=0)
+                        log(f"[coordinator] {halted['detail']}")
+                        break
             sleep(tick)
     finally:
         for sig, handler in previous.items():

@@ -47,7 +47,7 @@ PILOT_MAX_TARGETS_PER_PORT = 5000
 # incomplete `run`. `stalled` is listed on purpose: a shard made no progress for operations.stall_minutes.
 # run/systemd/scanner-coordinator.service must not restart on 2, 4, 5 and 6 (RestartPreventExitStatus).
 EXIT_STOPPED = 5
-# `disk` is a stop between shards for lack of free space (operations.min_free_gb_between_shards): free space, run again.
+# `disk` is a stop for lack of free space (operations.min_free_gb_between_shards, or operations.min_free_gb with --decoupled): free space, run again.
 EXIT_DISK = 6
 CAMPAIGN_EXIT = {"preflight_failed": 2, "zero_responsive": 4, "drain": 0, "stalled": EXIT_STOPPED, "disk": EXIT_DISK}
 
@@ -545,11 +545,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--remove-source", action="store_true",
                     help="export-shard: after every check passed, remove the exported files from the source (a stub stays)")
     ap.add_argument("--archive-to", type=Path, metavar="DIR",
-                    help="campaign: when the output disk runs low, export finished shards to DIR (verified before any removal)")
+                    help="campaign: when the output disk runs low, export finished shards to DIR (verified before any removal). With --decoupled "
+                         "the output root is the fast disk, DIR the slow one: shards are exported when a start is held back by the "
+                         "operations.min_free_gb floor, and an export that fails pauses the starts until it works again")
     ap.add_argument("--archive-remove-source", action="store_true",
                     help="campaign: with --archive-to, remove the exported files from the output disk once verified")
     ap.add_argument("--archive-when-free-gb-below", type=float, default=None, metavar="GB",
-                    help="campaign: with --archive-to, export when less than this is free (default: less than a shard start needs)")
+                    help="campaign: with --archive-to, export when less than this is free (default: less than a shard start needs; with --decoupled "
+                         "also when the min_free_gb floor holds a start back)")
     args = ap.parse_args(argv)
 
     if args.command in SETTINGS_COMMANDS:
