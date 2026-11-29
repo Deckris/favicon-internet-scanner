@@ -212,14 +212,14 @@
     "zmap": "<host>"
   },
   "tuning": {
-    "favicon_fetch_max": 2,
-    "favicon_hang_minutes": 120,
+    "favicon_fetch_max": 0,
+    "favicon_hang_minutes": 0,
     "hang_ignores_limiter_outage": true,
     "hung_stage_restarts": 3,
-    "lookahead_shards": 6,
-    "memory_kill_restarts": 3,
-    "min_free_gb": 60.0,
-    "network_hang_minutes": 20
+    "lookahead_shards": 0,
+    "memory_kill_restarts": 0,
+    "min_free_gb": 0.0,
+    "network_hang_minutes": 0
   },
   "vantage": {
     "gateway_mac": null,

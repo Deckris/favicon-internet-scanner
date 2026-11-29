@@ -53,9 +53,9 @@ def test_defaults_apply_without_entering_the_stored_config(tmp_path):
     cfg = load_config(write_config(tmp_path))
     assert vars(cfg.tuning) == TUNING_DEFAULTS
     assert not set(TUNING_DEFAULTS) & set(cfg.raw["operations"])
-    assert (cfg.tuning.favicon_fetch_max, cfg.tuning.lookahead_shards, cfg.tuning.min_free_gb) == (2, 6, 60)
-    assert (cfg.tuning.network_hang_minutes, cfg.tuning.favicon_hang_minutes) == (20, 120)
-    assert (cfg.tuning.memory_kill_restarts, cfg.tuning.hung_stage_restarts) == (3, 3)
+    assert (cfg.tuning.favicon_fetch_max, cfg.tuning.lookahead_shards, cfg.tuning.min_free_gb) == (0, 0, 0)
+    assert (cfg.tuning.network_hang_minutes, cfg.tuning.favicon_hang_minutes) == (0, 0)
+    assert (cfg.tuning.memory_kill_restarts, cfg.tuning.hung_stage_restarts) == (0, 3)
 
 
 def test_changed_knobs_keep_the_checksum_and_take_effect(tmp_path):

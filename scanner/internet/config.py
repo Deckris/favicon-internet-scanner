@@ -144,13 +144,13 @@ def sha256_file(path: Path) -> str:
 # the free-space floor, the hang timeouts and the free-restart caps. They schedule and supervise a run and change
 # nothing it measures. They are never written into the stored config by default, so an existing config keeps its checksum.
 TUNING_DEFAULTS: dict[str, Any] = {
-    "favicon_fetch_max": 2,                  # favicon stages in their fetch phase at once (0 = no cap)
-    "lookahead_shards": 6,                   # shards that may wait for their network stage before ZMap stops starting sweeps (0 = no cap)
-    "min_free_gb": 60,                       # free space (GB) the active output disk keeps; no decoupled start passes below it (0 = off)
-    "network_hang_minutes": 20,              # a network stage with no output, sockets or CPU this long counts as hung (0 = off)
-    "favicon_hang_minutes": 120,             # a favicon stage with no output or disk activity this long counts as hung (0 = off)
+    "favicon_fetch_max": 0,                  # favicon stages in their fetch phase at once (0 = no cap)
+    "lookahead_shards": 0,                   # shards that may wait for their network stage before ZMap stops starting sweeps (0 = no cap)
+    "min_free_gb": 0,                        # free space (GB) the active output disk keeps; no decoupled start passes below it (0 = off)
+    "network_hang_minutes": 0,               # a network stage with no output, sockets or CPU this long counts as hung (0 = off)
+    "favicon_hang_minutes": 0,               # a favicon stage with no output or disk activity this long counts as hung (0 = off)
     "hang_ignores_limiter_outage": True,     # no hang is declared while the limiter is down
-    "memory_kill_restarts": 3,               # restarts per shard after a memory kill that do not use an attempt
+    "memory_kill_restarts": 0,               # restarts per shard after a memory kill that do not use an attempt
     "hung_stage_restarts": 3,                # restarts per shard after a hang that do not use an attempt
 }
 TUNING_KEYS = tuple(TUNING_DEFAULTS)
@@ -207,7 +207,7 @@ ARCHIVE_KEYS = tuple(ARCHIVE_DEFAULTS)
 #     systemd-run line that sets memory limits); an empty list is the plain command. The archive process and the ZMap stage never get one.
 #   parent_death: "auto" puts a parent-death wrapper (setpriv --pdeathsig, or a Python stub) in front of every tool and worker the
 #     scanner starts; "off" starts them plain, with no death signal armed by the launcher (the worker's own guard stays).
-MEMORY_DEFAULTS: dict[str, Any] = {"fetch_min_available_gb": 14.0, "store_cache_mib": 512,
+MEMORY_DEFAULTS: dict[str, Any] = {"fetch_min_available_gb": 0.0, "store_cache_mib": 0,
                                    "launcher_prefix_favicon": [], "launcher_prefix_network": [], "parent_death": "auto"}
 PARENT_DEATH_MODES = ("auto", "off")
 MEMORY_KEYS = tuple(MEMORY_DEFAULTS)

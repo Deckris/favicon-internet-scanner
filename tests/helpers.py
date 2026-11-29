@@ -350,3 +350,8 @@ def unwrap_death(cmd: list[str]) -> list[str]:
         if cmd[i] == sys.executable and cmd[i + 1:i + 3] == ["-m", "scanner.internet"]:
             return list(cmd[i:])
     return list(cmd)
+
+
+# The operating limits are off by default. Tests of the limits ask for these values.
+LIMITS_ON = {"min_free_gb": 60, "favicon_fetch_max": 2, "lookahead_shards": 6, "network_hang_minutes": 20, "favicon_hang_minutes": 120,
+             "memory_kill_restarts": 3, "fetch_min_available_gb": 14, "store_cache_mib": 512}

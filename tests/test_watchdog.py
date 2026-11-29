@@ -16,6 +16,7 @@ from scanner.internet import campaign, coordinator
 from scanner.internet import watchdog as wd
 from scanner.internet.config import load_config
 from tests.test_coordinator import Cluster
+from tests.helpers import LIMITS_ON
 from tests.test_scale import _cfg
 
 START = 1_800_000_000.0
@@ -342,7 +343,7 @@ def drive(tmp_path, cfg, rig, monkeypatch, **kw):
 
 
 def make_cfg(tmp_path, shards=2, **ops):
-    return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations=ops))
+    return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations={**LIMITS_ON, **ops}))
 
 
 def stage(cfg, shard, name):

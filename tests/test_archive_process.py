@@ -17,6 +17,7 @@ import pytest
 from scanner.internet import archive, campaign, coordinator, outputs
 from scanner.internet.__main__ import main
 from scanner.internet.config import ARCHIVE_RETRY_SECONDS, load_config
+from tests.helpers import LIMITS_ON
 from tests.test_scale import _cfg
 from tests import test_coordinator as tc
 from tests.test_network_split import _finished
@@ -535,7 +536,7 @@ def _escalation_world(tmp_path, readings, **ops):
     """One finished shard waiting for the archive next to a shard whose sweep never ends (so the campaign is not winding down), a
     fake disk whose free space is set by hand before every pass, and a fake clock. Returns the pairs (free GB, mode in the control
     file after that pass)."""
-    cfg = load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": 2}, operations=ops))
+    cfg = load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": 2}, operations={**LIMITS_ON, **ops}))
     cluster = tc.Cluster(cfg, durations={("zmap", 1): 10_000})
     clock = Clock()
     fake = tc.FakeArchive(cluster, clock, polls=10_000)

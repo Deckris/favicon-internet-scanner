@@ -31,8 +31,8 @@ def fake_roots(tmp_path, monkeypatch):
     monkeypatch.setattr(coordinator, "run_decoupled", run_decoupled)
 
 
-def make_cfg(tmp_path, shards=3):
-    return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}))
+def make_cfg(tmp_path, shards=3, **ops):
+    return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations=ops))
 
 
 class FakeProc:
@@ -246,7 +246,7 @@ def test_worker_limits_hold(tmp_path):
 
 
 def test_failed_attempt_is_retried_and_a_killed_child_returns_to_pending(tmp_path):
-    cfg = make_cfg(tmp_path)
+    cfg = make_cfg(tmp_path, memory_kill_restarts=3)
     cluster = Cluster(cfg, fail={("network", 1): [-9, 1, 0]})
     result = run(cfg, cluster, tmp_path)
     assert result["complete"]

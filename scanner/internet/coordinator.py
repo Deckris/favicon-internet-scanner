@@ -30,14 +30,15 @@ restarts of the coordinator, with its attempt count; only ``retry_failed`` (``--
 A network or favicon stage that shows no sign of life for long (``watchdog.py``, knobs ``network_hang_minutes``, ``favicon_hang_minutes``,
 ``hang_ignores_limiter_outage``) is ended and started again without using an attempt, ``hung_stage_restarts`` times per shard
 (the sum of ``hang_restarts`` over its stage records); a hang after that is an ordinary failed attempt.
+The hang timeouts default to 0, which switches the watchdog off.
 
 A worker that the system ended with signal 9 (return code -9, as after a memory-limit kill) is also started again without using an attempt,
-``memory_kill_restarts`` times per shard (the sum of ``memory_restarts`` over its stage records); after that a -9 is an ordinary failed
+``memory_kill_restarts`` times per shard (default 0: no free restart; the sum of ``memory_restarts`` over its stage records); after that a -9 is an ordinary failed
 attempt. Signal 9 cannot be told from a manual kill, so every such restart is counted, logged and recorded with the cause ``memory``.
 Not mapped: a worker the coordinator is stopping, a worker the watchdog ended, and every other signal (including -15 and -10).
 
 Every start (sweep, network stage, favicon stage) passes the free-space gate first (``campaign.SpaceGate``, floor ``operations.min_free_gb``,
-default 60 GB; 0 switches it off). The floor is the one that counts for the disk holding the active shards: the output root. It is a
+default 0, which switches it off). The floor is the one that counts for the disk holding the active shards: the output root. It is a
 start gate for the decoupled coordinator only. ``operations.min_free_gb_between_shards`` stays what it was, the older floor checked before a
 sweep starts (and by the sequential and overlapped campaigns); when it is set, a sweep must pass both checks, so the larger requirement
 wins. ``operations.min_free_mib`` is neither: it stops a stage that is already running when the disk is nearly full, far below the floor.
@@ -58,7 +59,7 @@ A coordinator that starts and finds a child of an earlier coordinator still runn
 reused, file by file, after it has been read back). With nothing running, nothing to export and the floor still holding the next start
 back, the campaign ends resumable with reason ``disk``.
 
-ZMap look-ahead (``operations.lookahead_shards``, K; default 6, 0 or less means no cap). A shard *waits for its network stage* when its
+ZMap look-ahead (``operations.lookahead_shards``, K; default 0, 0 or less means no cap). A shard *waits for its network stage* when its
 sweep is done, its network stage is pending (not running, not done) and none of its stages has failed (``campaign.waiting_for_network``).
 A new sweep starts only while fewer than K shards wait; the sweep that is running does not count, so at most K shards wait at once. A
 shard that failed, or that is still sweeping or already in its network stage, is not counted. The cap only delays the next start: the shards
@@ -70,12 +71,12 @@ forever). The hold is a ``pause`` row with reason ``lookahead`` in ``decisions.c
 ``campaign.json``. Every stage record keeps ``first_started_at`` (the first start of the stage) next to ``started_at`` (the latest attempt)
 and ``finished_at``; ``attempts.csv`` has the start and end of every attempt.
 
-Memory limits (each part has its own switch). ``operations.favicon_fetch_max`` (default 2, 0 = no cap) bounds the favicon stages
+Memory limits (each part has its own switch). ``operations.favicon_fetch_max`` (default 0 = no cap) bounds the favicon stages
 that are in their fetch phase at once, while ``favicon_workers`` still bounds the stages that run. The fetch phase is not reported by the worker;
 the coordinator infers it from the one file the stage already writes, ``raw/favicon_records.jsonl``: a favicon stage counts as fetching from its
 start until its record log has grown at least once in this attempt and has then not grown for ``campaign.FETCH_IDLE_SECONDS``. A start the cap
 refuses stays pending (counter ``fetch_deferrals``). Before a favicon stage starts, ``SpaceGate.admit`` also checks RAM (``operations.fetch_min_available_gb``,
-default 14, 0 = off): the lowest MemAvailable of the last 10 minutes, read from ``/proc/meminfo`` on the injected clock, must reach it. A refusal is the
+default 0 = off): the lowest MemAvailable of the last 10 minutes, read from ``/proc/meminfo`` on the injected clock, must reach it. A refusal is the
 hold reason ``ram``: a pause row and a matching resume row in ``decisions.csv``, the counters in ``memory_gate`` of ``campaign.json``; it never halts the
 campaign, uses no attempt and is not an archive fault. With nothing of ours running and the RAM still low after ``campaign.RAM_ALERT_SECONDS`` an ALERT line
 is written and the hold goes on; an unreadable meminfo gives no hold (logged once). ``operations.store_cache_mib`` is handed to favicon stages as
@@ -632,14 +633,14 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         end_old_archive_worker(cdir / ARCHIVE_DIR, alive, sleep, log, meas)
     tuning = getattr(cfg, "tuning", None)
     hang_cap = getattr(tuning, "hung_stage_restarts", 3)
-    memory_cap = getattr(tuning, "memory_kill_restarts", 3)
-    dog = watchdog_mod.Watchdog(network_minutes=getattr(tuning, "network_hang_minutes", 20), favicon_minutes=getattr(tuning, "favicon_hang_minutes", 120),
+    memory_cap = getattr(tuning, "memory_kill_restarts", 0)
+    dog = watchdog_mod.Watchdog(network_minutes=getattr(tuning, "network_hang_minutes", 0), favicon_minutes=getattr(tuning, "favicon_hang_minutes", 0),
                                 ignore_limiter_outage=getattr(tuning, "hang_ignores_limiter_outage", True), proc_root=proc_root, clock=clock)
     dog_probe: dict[str, Any] = {"at": float("-inf"), "problem": None}
     dog_failed = False
     # the default size function walks trees: it runs on a background thread, never in this loop (an injected one is called as it is)
     sizer = campaign.BackgroundSizer(size_of) if size_of is outputs.tree_bytes else None
-    space = campaign.SpaceGate(shards, floor_gb=getattr(tuning, "min_free_gb", 60), path=cfg.output_dir, usage=disk_usage,
+    space = campaign.SpaceGate(shards, floor_gb=getattr(tuning, "min_free_gb", 0), path=cfg.output_dir, usage=disk_usage,
                                size_of=sizer or size_of, clock=clock, max_measures_per_pass=None if sizer else 1)
     knobs = getattr(cfg, "archive_knobs", None)
     archive_rate = float(getattr(knobs, "archive_mb_per_s", 12.0))
@@ -652,7 +653,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     archive_fault: dict[int, dict[str, Any]] = {}      # shard -> failures, last error, retry_at: exports that failed and are tried again
     space_hold: dict[str, Any] = {"reason": None, "start": None, "verdict": None, "ram": False}     # what held a start back in this pass of the loop
     memory = getattr(cfg, "memory_knobs", None)
-    fetch_max = int(getattr(tuning, "favicon_fetch_max", 2) or 0)       # favicon stages in their fetch phase at once; 0 = no cap
+    fetch_max = int(getattr(tuning, "favicon_fetch_max", 0) or 0)       # favicon stages in their fetch phase at once; 0 = no cap
     ram_min_gb = float(getattr(memory, "fetch_min_available_gb", 0.0) or 0.0)
     ram = campaign.RamWindow(proc_root, clock) if ram_min_gb > 0 else None
     space.ram, space.ram_min_gb = ram, ram_min_gb

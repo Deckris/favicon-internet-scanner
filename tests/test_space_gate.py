@@ -17,6 +17,7 @@ from scanner.internet import campaign, coordinator
 from scanner.internet import config as config_mod
 from scanner.internet.config import TUNING_DEFAULTS, TUNING_KEYS, config_checksum, load_config
 from tests.test_coordinator import Cluster, FakeArchive, make_cfg, fake_roots, run, state_of    # noqa: F401  (fake_roots is a fixture)
+from tests.helpers import LIMITS_ON
 from tests.test_scale import _cfg
 
 GIB = 1 << 30
@@ -83,7 +84,7 @@ class Ssd:
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     def build(shards=12, total_gb=110, other_gb=0.0, durations=None, fail_exports=0, **cfg_ops):
-        cfg = load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations=cfg_ops))
+        cfg = load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations={**LIMITS_ON, **cfg_ops}))
         cluster = Cluster(cfg, durations=durations)
         ssd = Ssd(cluster, total_gb, other_gb)
         clock = Clock()
@@ -436,7 +437,7 @@ def test_a_pause_recorded_by_an_earlier_coordinator_is_closed_at_the_next_start(
 
 def test_the_estimates_are_constants_and_not_knobs_so_checksums_and_manifests_stay_as_they_were():
     assert not [k for k in TUNING_KEYS if k.startswith(("space", "archive", "reserve"))]
-    assert "min_free_gb" in TUNING_DEFAULTS and TUNING_DEFAULTS["min_free_gb"] == 60
+    assert "min_free_gb" in TUNING_DEFAULTS and TUNING_DEFAULTS["min_free_gb"] == 0
     assert (config_mod.SPACE_ZMAP_ONLY_GB, config_mod.SPACE_NETWORK_DONE_GB, config_mod.SPACE_FAVICON_PEAK_GB) == (0.4, 12.0, 26.0)
     assert (config_mod.SPACE_FINISHED_MIN_GB, config_mod.SPACE_FINISHED_MAX_GB) == (4.0, 11.0)
     assert campaign.SPACE_HEADROOM_GB == pytest.approx({"zmap": 25.6, "network": 14.0, "favicon": 0.0})

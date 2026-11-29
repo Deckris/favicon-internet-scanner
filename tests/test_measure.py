@@ -317,7 +317,7 @@ def run_with_streams(cfg, cluster, tmp_path, **kw):
 
 @pytest.mark.skipif(not coordinator.available(), reason="needs POSIX file locks")
 def test_a_campaign_writes_the_streams_into_the_campaign_directory_only(tmp_path):
-    cfg = make_cfg(tmp_path)
+    cfg = make_cfg(tmp_path, memory_kill_restarts=3)
     cluster = Cluster(cfg, fail={("network", 1): [-9, 1, 0]})
     assert run_with_streams(cfg, cluster, tmp_path)["complete"]
     cdir = campaign.campaign_dir(cfg)

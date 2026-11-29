@@ -15,7 +15,7 @@ import pytest
 from scanner.internet import campaign, coordinator, watchdog
 from scanner.internet import config as config_mod
 from scanner.internet.config import (MEMORY_DEFAULTS, ConfigError, config_checksum, load_config, shared_config_checksum)
-from tests.helpers import unwrap_death, write_config
+from tests.helpers import LIMITS_ON, unwrap_death, write_config
 from tests.test_config import _rewrite
 from tests.test_coordinator import make_cfg, fake_roots, state_of    # noqa: F401  (fake_roots is a fixture)
 from tests.test_space_gate import FLOOR, GIB, Clock, decisions, entry_in, gate, world    # noqa: F401  (world is a fixture)
@@ -38,9 +38,9 @@ def fetching_now(cluster):
 
 def test_the_defaults_and_the_checksum(tmp_path):
     cfg = load_config(write_config(tmp_path))
-    assert cfg.tuning.favicon_fetch_max == 2
+    assert cfg.tuning.favicon_fetch_max == 0
     knobs = cfg.memory_knobs
-    assert (knobs.fetch_min_available_gb, knobs.store_cache_mib) == (14.0, 512)
+    assert (knobs.fetch_min_available_gb, knobs.store_cache_mib) == (0.0, 0)
     assert knobs.launcher_prefix_favicon == () and knobs.launcher_prefix_network == ()
     assert not set(MEMORY_DEFAULTS) & set(cfg.raw["operations"])           # defaults are not written into the stored config
     assert not set(MEMORY_DEFAULTS) & set(vars(cfg.tuning))                # and not into the manifest's tuning block
@@ -77,8 +77,8 @@ def test_zero_switches_each_part_off(tmp_path):
 
 # ------------------------------------------------------------------ the argv of a stage: one place, favicon and network only
 
-def test_a_favicon_stage_gets_the_cache_setting_and_nothing_else_by_default(tmp_path):
-    cfg = make_cfg(tmp_path)
+def test_a_favicon_stage_gets_the_cache_setting_and_nothing_else_when_it_is_set(tmp_path):
+    cfg = make_cfg(tmp_path, store_cache_mib=512)
     fav = coordinator.stage_command(cfg, tmp_path / "c.yaml", "favicon", 1, tmp_path / "run", "tok")
     assert fav[:2] == ["env", "SCANNER_STORE_CACHE_MIB=512"] and unwrap_death(fav)[:4] == [sys.executable, "-m", "scanner.internet", "stage-worker"]
     for stage in ("zmap", "network"):
@@ -94,7 +94,7 @@ def test_cache_zero_leaves_the_environment_alone(tmp_path):
 
 def _cfg_with(tmp_path, **ops):
     from tests.test_scale import _cfg
-    return _cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": 3}, operations=ops)
+    return _cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": 3}, operations={**LIMITS_ON, **ops})
 
 
 def test_the_prefix_goes_first_and_only_on_its_own_kind(tmp_path):

@@ -8,6 +8,7 @@ from scanner.internet import campaign, coordinator
 from scanner.internet.config import load_config
 from tests.test_coordinator import Cluster, seed_state, state_of
 from tests.test_limiter_outage_policy import Recorder, WallClock, with_socket, drive as limiter_drive
+from tests.helpers import LIMITS_ON
 from tests.test_scale import _cfg
 from tests.test_watchdog import Rig, drive
 from tests.test_watchdog import make_cfg as watchdog_cfg
@@ -17,7 +18,7 @@ pytestmark = pytest.mark.skipif(not coordinator.available(), reason="needs POSIX
 
 
 def make_cfg(tmp_path, shards=3, **ops):
-    return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations=ops))
+    return load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations={**LIMITS_ON, **ops}))
 
 
 def run_logged(cfg, cluster, tmp_path, **kw):
