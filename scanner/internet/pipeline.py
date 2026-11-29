@@ -1679,6 +1679,7 @@ def _run_stages_with(store, cfg, st, policy, splan, exclusions, run_dir, executo
         "output_schema": outputs.OUTPUT_SCHEMA, "compression": outputs.COMPRESSION,
         **({"compression_note": outputs.COMPRESSION_NOTE} if outputs.COMPRESSION_NOTE else {}),
         "output_checksums": checksums,
+        "tuning": vars(cfg.tuning),
         "limitations": limitations("ct_names" in counts),
         **({"ct_names": counts["ct_names"]} if "ct_names" in counts else {}),
     }

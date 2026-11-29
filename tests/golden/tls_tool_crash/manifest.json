@@ -211,6 +211,16 @@
     "zgrab2": "<host>",
     "zmap": "<host>"
   },
+  "tuning": {
+    "favicon_fetch_max": 2,
+    "favicon_hang_minutes": 120,
+    "hang_ignores_limiter_outage": true,
+    "hung_stage_restarts": 3,
+    "lookahead_shards": 6,
+    "memory_kill_restarts": 3,
+    "min_free_gb": 60.0,
+    "network_hang_minutes": 20
+  },
   "vantage": {
     "gateway_mac": null,
     "id": "test-vantage",

@@ -18,7 +18,7 @@ import yaml
 
 from scanner.internet import campaign, coordinator, pipeline
 from scanner.internet import resume as resume_mod
-from scanner.internet.config import (HOST_DERIVED_KEYS, HOST_LOCAL_SECTIONS, ConfigError, ScanConfig, config_checksum,
+from scanner.internet.config import (HOST_DERIVED_KEYS, HOST_LOCAL_SECTIONS, TUNING_KEYS, ConfigError, ScanConfig, config_checksum,
                                      load_config, shared_config_checksum)
 from tests.test_coordinator import Cluster, run as run_decoupled, state_of
 from tests.test_scale import _cfg, _fake_run
@@ -267,6 +267,10 @@ GOOD_VALUES = {
     ("favicon", "stage_max_seconds"): (8000, 9000), ("favicon", "worker_max_lookups"): (10, 20000),
     ("favicon", "prefetch"): (False, True), ("favicon", "fast_jobs"): (False, True),
     ("operations", "stall_minutes"): (2, 600), ("target_policy", "exclusions_overlay_file"): ("a.txt", "b.txt"),
+    ("operations", "favicon_fetch_max"): (1, 4), ("operations", "lookahead_shards"): (2, 9), ("operations", "min_free_gb"): (10, 90),
+    ("operations", "network_hang_minutes"): (5, 50), ("operations", "favicon_hang_minutes"): (30, 300),
+    ("operations", "hang_ignores_limiter_outage"): (False, True), ("operations", "memory_kill_restarts"): (0, 7),
+    ("operations", "hung_stage_restarts"): (0, 7),
 }
 
 
@@ -346,7 +350,7 @@ def test_shared_checksum_still_follows_the_sample(tmp_path):
 
 
 def test_operations_is_host_local_and_host_derived_at_the_same_time():
-    assert "operations" in HOST_LOCAL_SECTIONS and HOST_DERIVED_KEYS["operations"] == ("stall_minutes",)
+    assert "operations" in HOST_LOCAL_SECTIONS and HOST_DERIVED_KEYS["operations"] == ("stall_minutes", *TUNING_KEYS)
 
 
 # ------------------------------------------------------------------ the checksum function on odd input
@@ -620,9 +624,9 @@ def test_stall_minutes_appears_once_and_only_under_operations():
     assert pairs == [("operations", "stall_minutes")]
 
 
-def test_the_only_operations_key_in_the_table_is_stall_minutes():
+def test_the_only_operations_keys_in_the_table_are_stall_minutes_and_the_tuning_knobs():
     """Every other operations key (kill switch, egress interval, disk limits) is part of the campaign identity."""
-    assert HOST_DERIVED_KEYS["operations"] == ("stall_minutes",)
+    assert HOST_DERIVED_KEYS["operations"] == ("stall_minutes", *TUNING_KEYS)
 
 
 def test_stall_minutes_is_a_field_of_the_loaded_config():

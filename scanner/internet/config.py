@@ -110,6 +110,7 @@ class ScanConfig:
     approval_sha256: str = ""
     exclusions_overlay_file: Path | None = None    # live opt-outs, re-read while a run goes; host-local, not in the checksum
     ct_names: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(enabled=False, names_file=None, max_names_per_domain=50, max_domains_per_endpoint=8, names_sha256=None))
+    tuning: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**TUNING_DEFAULTS))    # operations.* knobs, see TUNING_DEFAULTS
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -135,6 +136,21 @@ def sha256_file(path: Path) -> str:
 # measurement.zmap_source_ports, the range ZMap draws its SYN source ports from, depends on the host's sysctl and
 # resolver setup and changes no target or rate.
 # dns.query_resolver_version only asks the resolver to name its software for the manifest; it changes no measurement.
+# The operations.* tuning knobs (TUNING_DEFAULTS) set how many favicon stages fetch at once, how far ZMap runs ahead,
+# the free-space floor, the hang timeouts and the free-restart caps. They schedule and supervise a run and change
+# nothing it measures. They are never written into the stored config by default, so an existing config keeps its checksum.
+TUNING_DEFAULTS: dict[str, Any] = {
+    "favicon_fetch_max": 2,                  # favicon stages in their fetch phase at once
+    "lookahead_shards": 6,                   # shards ZMap may finish ahead of the network stages
+    "min_free_gb": 60,                       # free space (GB) the active output disk keeps
+    "network_hang_minutes": 20,              # a network stage with no output, sockets or CPU this long counts as hung (0 = off)
+    "favicon_hang_minutes": 120,             # a favicon stage with no output or disk activity this long counts as hung (0 = off)
+    "hang_ignores_limiter_outage": True,     # no hang is declared while the limiter is down
+    "memory_kill_restarts": 3,               # restarts per shard after a memory kill that do not use an attempt
+    "hung_stage_restarts": 3,                # restarts per shard after a hang that do not use an attempt
+}
+TUNING_KEYS = tuple(TUNING_DEFAULTS)
+
 HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
     "measurement": ("zgrab_senders", "zgrab_parallel_batches", "zgrab_batch_size", "limiter_socket",
                     "zmap_source_ports"),
@@ -143,7 +159,7 @@ HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
                 "prefetch", "fast_jobs"),
     # How long a stage may go without a sign of progress before it is aborted. It decides when a run is stopped, not
     # what it measures, and a host with slower disks needs a longer limit than a fast one.
-    "operations": ("stall_minutes",),
+    "operations": ("stall_minutes", *TUNING_KEYS),
     # The live exclusions overlay: an opt-out must take effect without starting a new campaign.
     "target_policy": ("exclusions_overlay_file",),
     # The CT name list sits at a different path on each host; the manifest records the file's SHA-256.
@@ -191,6 +207,29 @@ def _source_ports(value: Any) -> str | None:
     if not 1 <= start <= end <= 65535:
         raise ConfigError("measurement.zmap_source_ports must lie within 1-65535 with start not above end")
     return f"{start}-{end}"
+
+
+def _number(value: Any, name: str) -> Any:
+    """The value itself when it is an int or a float (not a bool or a string), otherwise a ConfigError."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} must be a number")
+    return value
+
+
+def _tuning(ops: dict[str, Any]) -> SimpleNamespace:
+    """The operations.* tuning knobs with their defaults filled in."""
+    d = TUNING_DEFAULTS
+    get = lambda key: ops.get(key, d[key])      # noqa: E731
+    return SimpleNamespace(
+        favicon_fetch_max=_int(get("favicon_fetch_max"), "operations.favicon_fetch_max", 1, 64),
+        lookahead_shards=_int(get("lookahead_shards"), "operations.lookahead_shards", 1, 10**4),
+        min_free_gb=_float(_number(get("min_free_gb"), "operations.min_free_gb"), "operations.min_free_gb", 0.0, 10**6),
+        network_hang_minutes=_int(get("network_hang_minutes"), "operations.network_hang_minutes", 0, 10**5),
+        favicon_hang_minutes=_int(get("favicon_hang_minutes"), "operations.favicon_hang_minutes", 0, 10**5),
+        hang_ignores_limiter_outage=_bool(get("hang_ignores_limiter_outage"), "operations.hang_ignores_limiter_outage"),
+        memory_kill_restarts=_int(get("memory_kill_restarts"), "operations.memory_kill_restarts", 0, 1000),
+        hung_stage_restarts=_int(get("hung_stage_restarts"), "operations.hung_stage_restarts", 0, 1000),
+    )
 
 
 def config_checksum(raw: dict[str, Any]) -> str:
@@ -521,7 +560,8 @@ def load_config(path: Path, *, base_dir: Path | None = None, require_approval: b
     elif tr["contact"] not in f["user_agent"] and tr["info_url"] not in f["user_agent"]:
         raise ConfigError("fetch.user_agent must embed the transparency contact or info URL")
     out = _section(raw, "output", {"dir", "max_listed_targets", "compact", "prune_raw_keep_every"}, {"dir"})
-    ops = _section(raw, "operations", {"kill_switch_file", "egress_check_seconds", "min_free_mib", "min_free_gb_between_shards", "stall_minutes"},
+    ops = _section(raw, "operations", {"kill_switch_file", "egress_check_seconds", "min_free_mib", "min_free_gb_between_shards", "stall_minutes",
+                                                 *TUNING_KEYS},
                    {"kill_switch_file"})
     bins = _section({"binaries": raw.get("binaries") or {}}, "binaries", {"zmap", "zgrab2", "zdns"}, set())
 
@@ -544,6 +584,7 @@ def load_config(path: Path, *, base_dir: Path | None = None, require_approval: b
         compact_outputs=_bool(out.get("compact", True), "output.compact"),
         prune_raw_keep_every=_int(out.get("prune_raw_keep_every", 0), "output.prune_raw_keep_every", 0, 10**6),
         stall_minutes=_int(ops.get("stall_minutes", 30), "operations.stall_minutes", 0, 10**5),
+        tuning=_tuning(ops),
         exclusions_overlay_file=rel(tp["exclusions_overlay_file"]) if tp.get("exclusions_overlay_file") else None,
         exclusions_file=excl_file, exclusions_sha256=str(tp["exclusions_sha256"]).lower(),
         approval_file=rel(tp["approval_file"]),
