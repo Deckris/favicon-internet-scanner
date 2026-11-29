@@ -65,7 +65,7 @@ def test_changed_knobs_keep_the_checksum_and_take_effect(tmp_path):
 
 
 @pytest.mark.parametrize("key, value", [
-    ("favicon_fetch_max", 0), ("favicon_fetch_max", "two"), ("lookahead_shards", 0), ("min_free_gb", -1),
+    ("favicon_fetch_max", 0), ("favicon_fetch_max", "two"), ("lookahead_shards", -1), ("min_free_gb", -1),
     ("min_free_gb", True), ("min_free_gb", "60"),
     ("network_hang_minutes", -5), ("favicon_hang_minutes", 1.5), ("hang_ignores_limiter_outage", "yes"),
     ("memory_kill_restarts", -1), ("hung_stage_restarts", True),
@@ -122,3 +122,9 @@ def test_changed_stream_switches_keep_the_checksum_and_take_effect(tmp_path):
 def test_a_bad_stream_switch_is_refused(tmp_path, key, value):
     with pytest.raises(ConfigError, match=key):
         load_config(_rewrite(tmp_path, lambda d: d["operations"].update({key: value})))
+
+
+def test_lookahead_zero_switches_the_cap_off_and_keeps_the_checksum(tmp_path):
+    base = load_config(write_config(tmp_path))
+    cfg = load_config(_rewrite(tmp_path, lambda d: d["operations"].update({"lookahead_shards": 0})))
+    assert cfg.tuning.lookahead_shards == 0 and cfg.checksum == base.checksum

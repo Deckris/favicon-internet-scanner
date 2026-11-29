@@ -142,7 +142,7 @@ def sha256_file(path: Path) -> str:
 # nothing it measures. They are never written into the stored config by default, so an existing config keeps its checksum.
 TUNING_DEFAULTS: dict[str, Any] = {
     "favicon_fetch_max": 2,                  # favicon stages in their fetch phase at once
-    "lookahead_shards": 6,                   # shards ZMap may finish ahead of the network stages
+    "lookahead_shards": 6,                   # shards that may wait for their network stage before ZMap stops starting sweeps (0 = no cap)
     "min_free_gb": 60,                       # free space (GB) the active output disk keeps; no decoupled start passes below it (0 = off)
     "network_hang_minutes": 20,              # a network stage with no output, sockets or CPU this long counts as hung (0 = off)
     "favicon_hang_minutes": 120,             # a favicon stage with no output or disk activity this long counts as hung (0 = off)
@@ -257,7 +257,7 @@ def _tuning(ops: dict[str, Any]) -> SimpleNamespace:
     get = lambda key: ops.get(key, d[key])      # noqa: E731
     return SimpleNamespace(
         favicon_fetch_max=_int(get("favicon_fetch_max"), "operations.favicon_fetch_max", 1, 64),
-        lookahead_shards=_int(get("lookahead_shards"), "operations.lookahead_shards", 1, 10**4),
+        lookahead_shards=_int(get("lookahead_shards"), "operations.lookahead_shards", 0, 10**4),
         min_free_gb=_float(_number(get("min_free_gb"), "operations.min_free_gb"), "operations.min_free_gb", 0.0, 10**6),
         network_hang_minutes=_int(get("network_hang_minutes"), "operations.network_hang_minutes", 0, 10**5),
         favicon_hang_minutes=_int(get("favicon_hang_minutes"), "operations.favicon_hang_minutes", 0, 10**5),

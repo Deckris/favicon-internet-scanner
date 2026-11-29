@@ -457,3 +457,50 @@ def test_changing_the_floor_keeps_the_config_checksum(tmp_path):
     for floor in (0, 35.5, 90):
         assert config_checksum({**base, "operations": {**base["operations"], "min_free_gb": floor}}) == config_checksum(base)
     assert config_checksum({**base, "operations": {**base["operations"], "min_free_mib": 1024}}) != config_checksum(base)      # the older settings stay in it
+
+
+# ------------------------------------------------------------------ the look-ahead cap next to the floor
+
+def test_the_floor_and_the_lookahead_cap_hold_and_release_separately(world):
+    """Both holds are active at once. Each has its own pause row and its own matching resume row; releasing one never writes the
+    other's resume, and a hold of the cap never halts the campaign with reason disk."""
+    durations = {("network", 0): 40, ("network", 1): 70}
+    cfg, cluster, ssd, clock, go = world(shards=8, total_gb=200, durations=durations, lookahead_shards=2)
+    seen = {"ticks": 0, "floor_at": None}
+
+    def hook(ssd, clock):
+        kinds = [(r["decision"], r["reason"]) for r in rows(cfg, "decisions.csv") if r["decision"] in ("pause", "resume")]
+        if ("pause", "lookahead") in kinds and ("pause", "floor") not in kinds:
+            ssd.other = 100 * GIB                     # the disk is squeezed while the cap holds: network starts are refused
+        if ("pause", "floor") in kinds and seen["floor_at"] is None:
+            seen["floor_at"] = seen["ticks"]
+        seen["ticks"] += 1
+        if seen["floor_at"] is not None and seen["ticks"] - seen["floor_at"] >= 4:
+            ssd.other = 0.0                           # the squeeze ends
+    result = go(hook, network_workers=2, favicon_workers=2)
+    assert result["complete"] and result["stopped"] is None
+    seq = [(r["decision"], r["reason"]) for r in rows(cfg, "decisions.csv") if r["decision"] in ("pause", "resume")]
+    assert ("pause", "floor") in seq and ("pause", "lookahead") in seq
+    both = [reason for _, reason in seq if reason in ("floor", "lookahead", "was held for floor", "was held for lookahead")]
+    assert both[:3] == ["lookahead", "floor", "was held for floor"]        # the floor came and went while the cap was holding
+    for reason in ("floor", "lookahead"):
+        mine = [d for d, r in seq if r == reason or r == f"was held for {reason}"]
+        assert mine == ["pause", "resume"] * (len(mine) // 2)           # matched, alternating, none without its pause
+    assert not [r for r in rows(cfg, "decisions.csv") if r["decision"] == "halt"]
+    assert not [r for r in rows(cfg, "decisions.csv") if r["decision"] == "archive_failed"]
+
+
+def test_sweeps_starved_counts_a_floor_refusal_while_the_network_stages_could_take_more(world):
+    """On a small disk the floor refuses a sweep while fewer shards wait than there are network workers: counted once per spell."""
+    cfg, cluster, ssd, clock, go = world(shards=8, total_gb=110, durations={("network", 0): 40, ("network", 1): 70}, lookahead_shards=6)
+    result = go(None, network_workers=3, favicon_workers=2)
+    assert result["complete"]
+    starved = state_of(cfg)["lookahead_gate"]["sweeps_starved"]
+    zmap_pauses = [r for r in decisions(cfg, "pause") if r["stage"] == "zmap"]
+    assert 1 <= starved <= len(zmap_pauses)
+
+
+def test_sweeps_starved_stays_zero_when_the_floor_never_refuses_a_sweep(world):
+    cfg, cluster, ssd, clock, go = world(shards=6, total_gb=400, lookahead_shards=2)
+    assert go(None, network_workers=3, favicon_workers=2)["complete"]
+    assert state_of(cfg)["lookahead_gate"]["sweeps_starved"] == 0

@@ -4,7 +4,8 @@
 worker processes (``python -m scanner.internet stage-worker``), one per stage of a shard:
 
 * **zmap**: sample list and ZMap sweep of a shard (``pipeline.run(stop_after_zmap=True)``). Exactly one at a time,
-  machine-wide. It never waits for downstream work; the next shard's sweep starts as soon as this one is done.
+  machine-wide. It does not wait for downstream work, except for the look-ahead cap below: the next shard's sweep starts as soon
+  as this one is done and fewer than ``lookahead_shards`` shards wait for their network stage.
 * **network**: TLS, HTTP, PTR, candidates, DNS and SNI from the shard's fact store (``pipeline.run(from_zmap=True)``).
   Up to ``network_workers`` at once, on any shard whose sweep is done. It never sends a ZMap probe.
 * **favicon**: ``pipeline.run_favicon_only`` on a shard whose network stages are done. Up to ``favicon_workers`` at once.
@@ -47,6 +48,18 @@ With ``--archive-to`` the coordinator exports finished shards (oldest first, ins
 that fails pauses every start (reason ``archive_failed``) until a retry, every ``ARCHIVE_RETRY_SECONDS``, works; running stages are never
 interrupted by a pause. With nothing running, nothing to export and the floor still holding the next start back, the campaign ends
 resumable with reason ``disk``.
+
+ZMap look-ahead (``operations.lookahead_shards``, K; default 6, 0 or less means no cap). A shard *waits for its network stage* when its
+sweep is done, its network stage is pending (not running, not done) and none of its stages has failed (``campaign.waiting_for_network``).
+A new sweep starts only while fewer than K shards wait; the sweep that is running does not count, so at most K shards wait at once. A
+shard that failed, or that is still sweeping or already in its network stage, is not counted. The cap only delays the next start: the shards
+are disjoint slices of one seeded permutation swept in index order, so the order of sweeps and what each one sweeps is the same with or
+without it. The hold is not the ``DRAIN`` file and not a space hold: it never ends the loop and never halts the campaign with
+reason ``disk`` or counts as an archive fault. The loop keeps polling workers, starting network and favicon stages and writing
+state while it holds, and it ends only when the campaign is done (the waiting shards are what release the cap, so it cannot hold
+forever). The hold is a ``pause`` row with reason ``lookahead`` in ``decisions.csv`` and a matching ``resume`` row, and ``lookahead_gate`` in
+``campaign.json``. Every stage record keeps ``first_started_at`` (the first start of the stage) next to ``started_at`` (the latest attempt)
+and ``finished_at``; ``attempts.csv`` has the start and end of every attempt.
 
 A ZMap sweep unit that is lost after the zmap stage was marked done (missing from the fact store, or reported by the network
 worker with ``EXIT_ZMAP_MISSING``) sends the shard back to a pending zmap stage. The sweep then repeats only the missing
@@ -538,6 +551,12 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     space_hold: dict[str, Any] = {"reason": None, "start": None, "verdict": None}     # what held a start back in this pass of the loop
     space_state: dict[str, Any] = {"reason": (state.get("space_gate") or {}).get("paused")}     # the pause in force: None, "floor" or "archive_failed"
     space_pass_exports = {"n": 0}                       # exports and failed exports in this pass of the loop: one per pass
+    lookahead = int(getattr(tuning, "lookahead_shards", 0) or 0)      # the ZMap look-ahead cap; 0 or less: no cap
+    look_held = {"on": False}                           # a sweep is held back by the cap right now (its own pause, never a space hold)
+    look_gate: dict[str, Any] = {"limit": lookahead, "paused": None,       # a restarted coordinator holds nothing yet
+                                 "sweeps_starved": int((state.get("lookahead_gate") or {}).get("sweeps_starved", 0) or 0)}
+    state["lookahead_gate"] = look_gate
+    starved = {"on": False, "now": False}               # a sweep is refused by the floor while the network stages could take more shards
 
     jobs: dict[tuple[int, str], _Job] = {}
     stopping: dict[str, Any] | None = None        # hard stop: children are asked to end, nothing starts
@@ -582,6 +601,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         st = entry["stages"][name]
         now = _now()
         pid = getattr(proc, "pid", None)
+        st.setdefault("first_started_at", now)      # started_at is the latest attempt; this one stays the first start of the stage
         st.update(status="running", owner_pid=pid, started_at=now, heartbeat=now, finished_at=None, error=None, not_before=None,
                   **(process_identity(pid) or {"owner_start": None, "owner_boot": None}))
         entry["status"] = derive_status(entry["stages"])
@@ -918,6 +938,33 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             meas.decision(None, None, "resume", f"was held for {previous}", **inputs)
             state["space_gate"] = {"paused": None, "since": _now(), **inputs}
 
+    def starve(i: int) -> bool:
+        """A sweep the free-space floor refused: counts as starved when fewer shards wait than there are network workers (the
+        network stages could take more). Always False: the sweep did not start."""
+        if space_hold["reason"] == "floor" and campaign.lookahead_waiting(shards) < n_workers:
+            starved["now"] = True
+        return False
+
+    def lookahead_pass(capped: bool, next_shard: int | None) -> None:
+        """Record when the look-ahead cap starts and stops holding the next sweep back: a ``pause`` row with reason ``lookahead``
+        and the matching ``resume`` row in decisions.csv, a log line, and the gate state in campaign.json. It is kept apart
+        from the space gate: its own pause and resume, no export, no halt."""
+        nonlocal dirty
+        if capped == look_held["on"]:
+            return
+        look_held["on"] = capped
+        waiting = campaign.lookahead_waiting(shards)
+        inputs = {"waiting_for_network": waiting, "limit": lookahead}
+        dirty = True
+        if capped:
+            log(f"[coordinator] no sweep starts for now (lookahead): {waiting} shard(s) wait for their network stage, the limit is {lookahead}")
+            meas.decision(next_shard, "zmap", "pause", "lookahead", **inputs)
+            look_gate.update(paused="lookahead", since=_now(), waiting_for_network=waiting)
+        else:
+            log("[coordinator] sweeps resume (they were held for lookahead)")
+            meas.decision(None, "zmap", "resume", "was held for lookahead", **inputs)
+            look_gate.update(paused=None, since=_now(), waiting_for_network=waiting)
+
     def pending(name: str, needs: str | None) -> list[int]:
         wall = clock()
         latest = wall + max(LIMITER_COOLDOWNS)
@@ -955,6 +1002,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                     shards[i]["stages"][name]["heartbeat"] = _now()
                 dirty = True
             blocked_zmap: str | None = None
+            capped = False                      # the next sweep waits for the look-ahead cap
+            starved["now"] = False
             nxt: list[int] = []
             space.begin_pass()
             space_hold.update(reason=None, start=None, verdict=None)
@@ -973,11 +1022,13 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 if nxt and count("zmap") == 0:
                     if (cdir / "DRAIN").exists():
                         blocked_zmap = "drain"
+                    elif campaign.lookahead_full(shards, lookahead):
+                        capped = True           # not a floor hold and not blocked_zmap: the campaign must neither halt nor end on it
                     elif (short := campaign.disk_shortfall(cfg, state)) is not None:
                         blocked_zmap = "disk"
                         note("disk", f"not starting the sweep of shard {nxt[0] + 1}/{cfg.shards}: {short}")
                         disk_detail = short
-                    elif limiter_ready() and admit(nxt[0], "zmap"):
+                    elif limiter_ready() and (admit(nxt[0], "zmap") or starve(nxt[0])):
                         lock_fd = _try_zmap_lock(lock_path)       # first: while an earlier sweep runs there is nothing to look up
                         if lock_fd is False:
                             note("lock", f"{lock_path} is held by a sweep that is still running; waiting for it to end")
@@ -998,12 +1049,17 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                             finally:
                                 if isinstance(lock_fd, int):
                                     os.close(lock_fd)          # a started worker (and ZMap) holds the lock from here on
+            if starved["now"] and not starved["on"]:
+                look_gate["sweeps_starved"] += 1       # counted once per spell, not once per pass
+                dirty = True
+            starved["on"] = starved["now"]
             if stopping is None and halted is None:
                 space_pass()
+                lookahead_pass(capped, nxt[0] if nxt else None)
                 meas.decision_if_changed("blocked", blocked_zmap, nxt[0] if blocked_zmap and nxt else None, "zmap",
                                          "hold_sweep" if blocked_zmap else "release_sweep", blocked_zmap or "no hold",
                                          detail=disk_detail if blocked_zmap == "disk" else None)
-            meas.coord_state(shards, jobs, stopping, halted, blocked_zmap or space_state["reason"], probe["problem"] is not None)
+            meas.coord_state(shards, jobs, stopping, halted, blocked_zmap or space_state["reason"] or ("lookahead" if look_held["on"] else None), probe["problem"] is not None)
             if dirty:
                 state["measure"] = meas.counters()
                 campaign._write_json(path, state, compact=True)
@@ -1043,6 +1099,10 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                         break
             sleep(tick)
     finally:
+        if look_held["on"]:                            # a pause row left open by a stop, a halt or an error: close it for readers
+            look_held["on"] = False
+            meas.decision(None, "zmap", "resume", "campaign ended while held for lookahead", waiting_for_network=campaign.lookahead_waiting(shards), limit=lookahead)
+            look_gate.update(paused=None, since=_now())
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         for j in jobs.values():                        # only reached on an unexpected error: leave nothing running

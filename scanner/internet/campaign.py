@@ -302,6 +302,32 @@ def shard_phase(entry: dict[str, Any]) -> str:
     return "none"
 
 
+def waiting_for_network(entry: dict[str, Any]) -> bool:
+    """Is this shard waiting for its network stage? True when its ZMap sweep is done, its network stage is still pending (not
+    running, not done, not failed) and no stage of the shard has failed. A shard whose sweep is running or pending, whose
+    network stage is running or finished, or that has a failed stage is not counted: a failed shard cannot proceed on its
+    own, so it must not hold back the sweeps of the others."""
+    stages = entry["stages"]
+    if any(st["status"] == "failed" for st in stages.values()):
+        return False
+    return stages["zmap"]["status"] == "done" and stages["network"]["status"] == "pending"
+
+
+def lookahead_waiting(shards: dict[int, dict[str, Any]]) -> int:
+    """How many shards of the campaign are waiting for their network stage (``waiting_for_network``)."""
+    return sum(1 for entry in shards.values() if waiting_for_network(entry))
+
+
+def lookahead_full(shards: dict[int, dict[str, Any]], limit: int) -> bool:
+    """The ZMap look-ahead cap (``operations.lookahead_shards``): may no further sweep start?
+
+    A sweep starts only while fewer than ``limit`` shards are waiting for their network stage. The sweep that runs right now is
+    not counted (it is not a waiting shard until it is done), and there is only one at a time, so at most ``limit`` shards
+    wait at any moment. ``limit`` of 0 or less means no cap. The cap changes only when a sweep starts, never which shard sweeps
+    next or what it sweeps: the shards are disjoint slices of one seeded permutation and they are swept in index order."""
+    return limit > 0 and lookahead_waiting(shards) >= limit
+
+
 @dataclass(frozen=True)
 class SpaceVerdict:
     """The answer of ``SpaceGate.admit``: may this stage start, and the numbers behind it (bytes)."""
