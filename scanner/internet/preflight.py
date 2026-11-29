@@ -79,8 +79,24 @@ def _zmap_has_file_cap(path: str, executor: Executor) -> bool:
     return rc == 0 and "cap_net_raw" in out
 
 
-def running_zmap_pids(names: tuple[str, ...] = ("zmap",), proc: Path = Path("/proc")) -> list[int] | None:
-    """Pids of processes whose command name is one of ``names`` (None where /proc is not available)."""
+INFO_FLAGS = frozenset({"--version", "-V", "--help", "-h"})   # a ZMap run with one of these prints text and sends nothing
+SWEEP_SETTLE_SECONDS = 1.0           # a process seen as another sweep must still be there this much later
+
+
+def _is_info_probe(entry: Path) -> bool:
+    """True for a ZMap process that only asks for its version or help text (every stage worker does this in its own preflight)."""
+    try:
+        args = (entry / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(a.decode("utf-8", errors="replace") in INFO_FLAGS for a in args[1:])
+
+
+def running_zmap_pids(names: tuple[str, ...] = ("zmap",), proc: Path = Path("/proc"), *, sweeps_only: bool = False) -> list[int] | None:
+    """Pids of processes whose command name is one of ``names`` (None where /proc is not available).
+
+    With ``sweeps_only`` the processes that only print the version or help text are left out.
+    """
     if not proc.is_dir():
         return None
     wanted = {n[:15] for n in names}            # comm is cut at 15 characters
@@ -90,11 +106,26 @@ def running_zmap_pids(names: tuple[str, ...] = ("zmap",), proc: Path = Path("/pr
         if not entry.name.isdigit() or int(entry.name) == me:
             continue
         try:
-            if (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() in wanted:
+            if (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() in wanted and not (sweeps_only and _is_info_probe(entry)):
                 found.append(int(entry.name))
         except OSError:
             continue
     return sorted(found)
+
+
+def other_sweep_pids(names: tuple[str, ...] = ("zmap",), proc: Path = Path("/proc"), *, settle: float = SWEEP_SETTLE_SECONDS,
+                     sleep: Callable[[float], None] = time.sleep) -> list[int] | None:
+    """Pids of ZMap processes that look like a running sweep and are still there ``settle`` seconds later.
+
+    A sweep lasts minutes. A process of the same name that is gone after a second (a version probe in the middle of
+    starting up or exiting, an operator's one-off command) is not another sweep, so it must not stop this one.
+    """
+    first = running_zmap_pids(names, proc, sweeps_only=True)
+    if not first or settle <= 0:
+        return first
+    sleep(settle)
+    again = running_zmap_pids(names, proc, sweeps_only=True)
+    return sorted(set(first) & set(again or []))
 
 
 def run_preflight(cfg: Any, splan: Any, *, run_dir: Path, executor: Executor = subprocess.run, offline: bool = False,
@@ -133,8 +164,8 @@ def run_preflight(cfg: Any, splan: Any, *, run_dir: Path, executor: Executor = s
                              f"{need} connections need about {mem_need:.1f} GiB plus {profile.RESERVED_MEMORY_GB:g} GiB for the system; "
                              f"the host has {mem_gib:.1f} GiB", warn=True))
     checks.extend(_kernel_limit_checks(need))
-    others = running_zmap_pids(("zmap", Path(cfg.binaries.zmap).name))
-    if others is not None and sends_zmap:      # a worker that never sends ZMap may run beside the one that does
+    others = other_sweep_pids(("zmap", Path(cfg.binaries.zmap).name)) if sends_zmap else None
+    if others is not None:      # a worker that never sends ZMap may run beside the one that does
         checks.append(_check("no_other_zmap", not others,
                              "no other zmap process is running" if not others else
                              f"zmap is already running on this host (pid {', '.join(map(str, others[:5]))}): a second sweep would exceed the approved "

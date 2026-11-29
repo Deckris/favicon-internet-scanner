@@ -1,10 +1,13 @@
 """A killed run must leave nothing sending: inherited phase lock, one sweep per host, stop checks before a due slot, stale attempts."""
+import functools
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +82,105 @@ def test_preflight_fails_while_another_zmap_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(preflight, "running_zmap_pids", lambda *a, **k: [])
     rep = preflight.run_preflight(cfg, splan, run_dir=tmp_path, executor=tools(), offline=True)
     assert next(c for c in rep["checks"] if c["name"] == "no_other_zmap")["status"] == "pass"
+
+def test_preflight_does_not_count_version_probes_and_waits_to_confirm(tmp_path, monkeypatch):
+    from tests.test_pipeline import tools
+    from scanner.internet import pipeline
+    cfg = load_config(_cfg(tmp_path))
+    _, splan, _ = pipeline.build_policy(cfg)
+    waits = []
+    monkeypatch.setattr(preflight, "other_sweep_pids", functools.partial(preflight.other_sweep_pids, sleep=waits.append))
+    monkeypatch.setattr(preflight, "running_zmap_pids", lambda *a, sweeps_only=False, **k: [] if sweeps_only else [4242])
+    rep = preflight.run_preflight(cfg, splan, run_dir=tmp_path, executor=tools(), offline=True)
+    assert next(c for c in rep["checks"] if c["name"] == "no_other_zmap")["status"] == "pass"
+    calls = []
+    monkeypatch.setattr(preflight, "running_zmap_pids", lambda *a, sweeps_only=False, **k: calls.append(sweeps_only) or [4242])
+    rep = preflight.run_preflight(cfg, splan, run_dir=tmp_path, executor=tools(), offline=True)
+    assert next(c for c in rep["checks"] if c["name"] == "no_other_zmap")["status"] == "fail"
+    assert calls == [True, True] and waits == [preflight.SWEEP_SETTLE_SECONDS]
+    calls.clear()
+    rep = preflight.run_preflight(cfg, splan, run_dir=tmp_path, executor=tools(), offline=True, sends_zmap=False)
+    assert not any(c["name"] == "no_other_zmap" for c in rep["checks"]) and calls == []
+
+
+
+def _fake_proc_args(root, entries):
+    """entries: pid -> (comm, argv); the argv is stored the way the kernel shows it, separated by NUL bytes."""
+    for pid, (comm, argv) in entries.items():
+        d = root / str(pid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    (root / "self").mkdir()
+
+
+SWEEP_ARGV = ["zmap", "-p", "443", "-o", "-", "--rate", "1000"]
+
+
+def test_a_version_probe_is_not_another_sweep(tmp_path):
+    _fake_proc_args(tmp_path, {51: ("zmap", ["zmap", "-C", "/dev/null", "--version"]), 52: ("zmap", ["zmap", "-V"]),
+                               53: ("zmap", ["zmap", "--help"]), 54: ("zmap", SWEEP_ARGV)})
+    assert preflight.running_zmap_pids(proc=tmp_path) == [51, 52, 53, 54]
+    assert preflight.running_zmap_pids(proc=tmp_path, sweeps_only=True) == [54]
+
+
+def test_a_process_whose_arguments_cannot_be_read_still_counts(tmp_path):
+    _fake_proc(tmp_path, {61: "zmap"})                       # no cmdline file: it may be a sweep that is starting
+    assert preflight.running_zmap_pids(proc=tmp_path, sweeps_only=True) == [61]
+
+
+def test_a_sweep_must_outlive_the_settle_wait(tmp_path):
+    _fake_proc_args(tmp_path, {71: ("zmap", SWEEP_ARGV), 72: ("zmap", ["zmap"])})
+    gone = []
+
+    def sleeper(seconds):
+        gone.append(seconds)
+        shutil.rmtree(tmp_path / "72")                       # the short-lived process ends while we wait
+
+    assert preflight.other_sweep_pids(proc=tmp_path, settle=0.5, sleep=sleeper) == [71]
+    assert gone == [0.5]
+
+
+def test_no_wait_when_nothing_looks_like_a_sweep(tmp_path):
+    _fake_proc_args(tmp_path, {81: ("zmap", ["zmap", "--version"])})
+    assert preflight.other_sweep_pids(proc=tmp_path, sleep=lambda s: pytest.fail("no need to wait")) == []
+    assert preflight.other_sweep_pids(proc=tmp_path / "missing") is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or shutil.which("sleep") is None, reason="needs /proc and a real process")
+def test_probes_started_at_full_speed_never_look_like_a_sweep(tmp_path):
+    """The failure to avoid: a worker scans /proc while another worker runs ``zmap --version``.
+
+    A copy of ``sleep`` stands in for ZMap (it also answers ``--version`` and exits at once).
+    """
+    fake = tmp_path / "zmap"
+    shutil.copy(shutil.which("sleep"), fake)
+    stop = threading.Event()
+
+    def probes():
+        while not stop.is_set():
+            subprocess.run([str(fake), "--version"], capture_output=True, check=False)
+
+    thread = threading.Thread(target=probes)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3
+        seen = scans = 0
+        while time.monotonic() < deadline:
+            scans += 1
+            if preflight.other_sweep_pids(("zmap",), settle=0.5):
+                seen += 1
+    finally:
+        stop.set()
+        thread.join()
+    assert scans >= 3 and seen == 0
+    sweep = subprocess.Popen([str(fake), "30"])             # a process of that name that stays is a sweep
+    try:
+        time.sleep(0.2)
+        assert preflight.other_sweep_pids(("zmap",), settle=0.5) == [sweep.pid]
+    finally:
+        sweep.kill()
+        sweep.wait()
 
 
 # ------------------------------------------------------------------ the sweep tool keeps the phase lock
