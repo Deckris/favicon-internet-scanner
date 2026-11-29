@@ -31,3 +31,4 @@ report/summary.json
 report/summary.md
 scanned_ips.txt
 work/facts.sqlite
+work/favicon_records.idx

@@ -57,6 +57,7 @@
     "favicon": {
       "enabled": true,
       "fallback": "always_if_no_image",
+      "fast_jobs": true,
       "icon_selection": "first_image",
       "javascript": {
         "concurrency": null,
@@ -76,6 +77,7 @@
         "max_total_fetches": 500,
         "min_interval_seconds": 1.0
       },
+      "prefetch": true,
       "processes": 1,
       "reuse_http_document": true,
       "stage_max_seconds": 7200,
