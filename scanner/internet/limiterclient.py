@@ -80,6 +80,39 @@ class LimiterClosed(LimiterOutage):
     """A claim or query was made on a client that has been closed. Not recorded as a limiter failure."""
 
 
+# The exceptions that end a stage because of the limiter and not because of the stage: the worker exits with code 77.
+# ``LimiterClosed`` is not one of them: a client closed under a running lookup is this process's own doing, and a
+# cooldown would not change it, so it ends the stage as an ordinary error even though it is a kind of ``LimiterOutage``.
+LIMITER_STOP_NAMES = ("LimiterOutage", "LimiterUnavailable", "LimiterRefused")
+
+
+def limiter_stop_name(exc: BaseException) -> str | None:
+    """The name of the limiter exception that ended a worker, or None when something else did. The name returned is that of the
+    limiter class in the exception's hierarchy, so a subclass counts; matching by name also covers a copy of the class
+    that is not this module's (an exception rebuilt on the far side of a process boundary). An explicit cause counts; an exception group counts
+    only when every member does."""
+    members = getattr(exc, "exceptions", None)
+    if isinstance(members, (list, tuple)) and members and all(isinstance(m, BaseException) for m in members):
+        names = [limiter_stop_name(m) for m in members]
+        return names[0] if all(names) else None
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        names = [cls.__name__ for cls in type(exc).__mro__]
+        if "LimiterClosed" in names:
+            return None
+        for name in names:
+            if name in LIMITER_STOP_NAMES:
+                return name
+        exc = getattr(exc, "__cause__", None)
+    return None
+
+
+def names_limiter_stop(text: str) -> bool:
+    """True when the recorded text of an error names one of the limiter exceptions."""
+    return any(name in text for name in LIMITER_STOP_NAMES)
+
+
 # What went wrong in this process, for the code that decides how a stage ended. A stage that did not finish only
 # because the limiter was out of reach is not the stage's fault, and is told apart by this record.
 _failures: collections.Counter[str] = collections.Counter()

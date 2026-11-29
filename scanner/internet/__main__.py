@@ -304,15 +304,15 @@ def _limiterd(args, ap) -> int:
 
 def _limiter_failure_only(manifest: dict) -> bool:
     """True when the stage ended unfinished and every failure it recorded is the limiter daemon being unreachable."""
+    from scanner.internet import limiterclient
     try:
-        from scanner.internet import limiterclient
         kinds = set(limiterclient.failure_kinds())
-    except (ImportError, AttributeError):
+    except AttributeError:
         kinds = set()
     if kinds - {"limiter"} or manifest.get("abort_reason") or manifest.get("stages_skipped"):
         return False
     texts = [str(v) for v in (manifest.get("stage_errors") or {}).values()]
-    named = [t for t in texts if "LimiterOutage" in t or "LimiterUnavailable" in t]
+    named = [t for t in texts if limiterclient.names_limiter_stop(t)]
     if manifest.get("tool_job_errors"):
         return False
     return len(named) == len(texts) and bool(named or kinds)
@@ -403,7 +403,9 @@ def _run_stage_worker(args, cfg) -> int:
         return coordinator.EXIT_RECYCLE
     except Exception as exc:
         print(f"RUN ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
-        if type(exc).__name__ in ("LimiterOutage", "LimiterUnavailable") and _limiter_failure_only({"stage_errors": {"run": type(exc).__name__}}):
+        from scanner.internet import limiterclient
+        limiter_name = limiterclient.limiter_stop_name(exc)
+        if limiter_name and _limiter_failure_only({"stage_errors": {"run": limiter_name}}):
             return coordinator.EXIT_LIMITER
         return 3
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8")) if (run_dir / "manifest.json").is_file() else {}

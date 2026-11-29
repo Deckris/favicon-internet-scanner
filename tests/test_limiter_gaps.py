@@ -39,8 +39,9 @@ class FailingFactory:
     outage while it is set up; one that owns an address of ``other_nets`` fails as ``other`` says: ``exit`` ends the
     process, ``raise`` makes building the fetcher raise. Picklable, so the spawned workers can use it."""
 
-    def __init__(self, limiter_nets=(), other_nets=(), other="exit", when="setup"):
+    def __init__(self, limiter_nets=(), other_nets=(), other="exit", when="setup", limiter_exc=LimiterOutage):
         self.limiter_nets, self.other_nets, self.other, self.when = tuple(limiter_nets), tuple(other_nets), other, when
+        self.limiter_exc = limiter_exc
 
     def __call__(self, pacer, owned=None, killed=None):
         mine = {ip.rsplit(".", 1)[0] for ip in (owned or ())}
@@ -51,7 +52,7 @@ class FailingFactory:
         if mine & set(self.limiter_nets):
             if self.when == "lookup":
                 return _RaisesMidStage()               # the outage comes up in the middle of the stage, in a lookup
-            raise LimiterOutage(OUTAGE_TEXT)           # what a worker reports when its limiter client cannot reach the daemon
+            raise self.limiter_exc(OUTAGE_TEXT)       # what a worker reports when its limiter client cannot reach the daemon
         return ProcessFetcher(pacer, None, None, None, 0.0)
 
 
