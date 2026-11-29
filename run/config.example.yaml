@@ -157,7 +157,7 @@ operations:
   # The settings below apply to `campaign --decoupled`. None of them enters the config checksum, so changing one does not start a new campaign.
   # Limits that are off unless set (0 = off):
   # min_free_gb: 60                       # no sweep, network stage or favicon stage starts while the disk holding the active shards has less free space than this
-  # favicon_fetch_max: 2                  # at most this many favicon stages in their fetch phase at once
+  # favicon_fetch_max: 2                  # at most this many favicon stages in their fetch phase (lookups only) at once
   # lookahead_shards: 6                   # ZMap starts no further sweep while this many shards wait for their network stage
   # fetch_min_available_gb: 14            # a favicon stage starts only while the lowest MemAvailable of the last 10 minutes is at least this many GiB
   # store_cache_mib: 512                  # page cache of a favicon stage's store, 16 to 16384 (0 = leave the environment as it is)
