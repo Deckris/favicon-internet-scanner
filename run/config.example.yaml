@@ -153,6 +153,36 @@ operations:
   # egress_check_seconds: 120             # how often the public address is re-checked during a run (0 = off)
   # min_free_mib: 512                     # the run stops when free disk space drops below this
   # min_free_gb_between_shards: 40        # a campaign starts no shard below this much free disk (default: twice the largest finished shard + 15 GB, 20 GB before the first; 0 = off)
+  #
+  # The settings below apply to `campaign --decoupled`. None of them enters the config checksum, so changing one does not start a new campaign.
+  # Limits that are off unless set (0 = off):
+  # min_free_gb: 60                       # no sweep, network stage or favicon stage starts while the disk holding the active shards has less free space than this
+  # favicon_fetch_max: 2                  # at most this many favicon stages in their fetch phase at once
+  # lookahead_shards: 6                   # ZMap starts no further sweep while this many shards wait for their network stage
+  # fetch_min_available_gb: 14            # a favicon stage starts only while the lowest MemAvailable of the last 10 minutes is at least this many GiB
+  # store_cache_mib: 512                  # page cache of a favicon stage's store, 16 to 16384 (0 = leave the environment as it is)
+  # Watchdog (off unless a timeout is set): a stage with no output, sockets, CPU or disk activity this long is ended and started again
+  # network_hang_minutes: 20
+  # favicon_hang_minutes: 120
+  # hung_stage_restarts: 3                # restarts per shard after a hang that do not use an attempt
+  # hang_ignores_limiter_outage: true     # no hang is declared while the limiter daemon is down
+  # memory_kill_restarts: 3               # restarts per shard of a stage ended by signal 9 that do not use an attempt (0 = it counts as a failed attempt)
+  # Background archive (only with --archive-to):
+  # archive_mb_per_s: 12                  # bound on the transfer rate of the archive copy (0 = no bound)
+  # archive_escalate_gb: 20               # the copy runs unbounded while free space is below min_free_gb plus this many GB
+  # Stage launch:
+  # launcher_prefix_favicon: [systemd-run, --user, --scope, -p, MemoryMax=12G]   # argv words put in front of a favicon stage command
+  # launcher_prefix_network: []           # the same for a network stage
+  # parent_death: auto                    # auto: tools and workers die with their parent (setpriv --pdeathsig); off: started plain
+  # Measurement files written into the campaign directory (all on by default; each switch takes true or false):
+  # log_decisions: true                   # decisions.csv
+  # log_moves: true                       # moves.csv
+  # log_attempts: true                    # attempts.csv
+  # log_disk_1min: true                   # disk_1min.csv
+  # log_capacity_5min: true               # capacity_5min.csv
+  # log_dstate: true                      # dstate.csv
+  # log_cgroup_10s: true                  # cgroup_10s.csv
+  # log_coord_state: true                 # coord_state.jsonl
 
 binaries:
   zmap: /opt/scanner/zmap-4.4.0/sbin/zmap
