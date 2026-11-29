@@ -224,6 +224,18 @@ def test_capacity_uses_known_sizes_and_walks_nothing(tmp_path, monkeypatch):
     assert (got[("active", "")]["shards"], got[("active", "")]["shards_with_known_size"]) == ("1", "0")
 
 
+def test_a_recorded_size_of_zero_is_not_a_known_size(tmp_path):
+    usage = lambda p: SimpleNamespace(total=1000, used=400, free=600)     # noqa: E731
+    done = {s: {"status": "done"} for s in coordinator.STAGES}
+    state = {"shard_states": {"0": {"status": "complete", "stages": done, "disk_bytes": 0},
+                              "1": {"status": "complete", "stages": done, "disk_bytes": 70}}}
+    m, _ = make(tmp_path, mounts={"output": tmp_path}, usage=usage, archive_configured=True)
+    m.poll({}, state)
+    got = {(r["kind"], r["name"]): r for r in rows(tmp_path / "campaign" / "capacity_5min.csv")}
+    row = got[("archive_waiting", "")]
+    assert (row["shards"], row["bytes"], row["shards_with_known_size"]) == ("2", "70", "1")
+
+
 def test_coordinator_state_is_appended_only_when_it_changes(tmp_path):
     m, _ = make(tmp_path)
     shards = {0: {"stages": {"zmap": {"status": "running", "attempts": 0, "heartbeat": "t1"}, "network": {"status": "pending"},

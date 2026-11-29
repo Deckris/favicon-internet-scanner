@@ -4,7 +4,7 @@ import json
 import pytest
 
 from scanner.internet import campaign, pipeline
-from scanner.internet.config import (HOST_DERIVED_KEYS, MEASURE_DEFAULTS, TUNING_DEFAULTS, ConfigError, config_checksum, load_config,
+from scanner.internet.config import (ARCHIVE_DEFAULTS, HOST_DERIVED_KEYS, MEASURE_DEFAULTS, TUNING_DEFAULTS, ConfigError, config_checksum, load_config,
                                      shared_config_checksum)
 from tests.helpers import FakeFetcher, write_config
 from tests.test_config import _rewrite
@@ -39,7 +39,7 @@ def test_the_knobs_are_left_out_of_the_checksum_wherever_they_are_set():
     assert config_checksum(with_knobs) == EXISTING_CHECKSUM
     assert shared_config_checksum(with_knobs) == EXISTING_SHARED_CHECKSUM
     assert set(CHANGED) == set(TUNING_DEFAULTS)
-    assert set(HOST_DERIVED_KEYS["operations"]) - {"stall_minutes"} == set(TUNING_DEFAULTS) | set(MEASURE_DEFAULTS)
+    assert set(HOST_DERIVED_KEYS["operations"]) - {"stall_minutes"} == set(TUNING_DEFAULTS) | set(MEASURE_DEFAULTS) | set(ARCHIVE_DEFAULTS)
 
 
 @pytest.mark.parametrize("key", ["min_free_gb_between_shards", "min_free_mib", "egress_check_seconds"])
@@ -128,3 +128,34 @@ def test_lookahead_zero_switches_the_cap_off_and_keeps_the_checksum(tmp_path):
     base = load_config(write_config(tmp_path))
     cfg = load_config(_rewrite(tmp_path, lambda d: d["operations"].update({"lookahead_shards": 0})))
     assert cfg.tuning.lookahead_shards == 0 and cfg.checksum == base.checksum
+
+
+ARCHIVE_CHANGED = {"archive_mb_per_s": 30.0, "archive_escalate_gb": 35.0}
+
+
+def test_the_archive_knobs_are_left_out_of_the_checksum_wherever_they_are_set():
+    with_knobs = {**EXISTING, "operations": {**EXISTING["operations"], **ARCHIVE_CHANGED}}
+    assert config_checksum(with_knobs) == EXISTING_CHECKSUM
+    assert shared_config_checksum(with_knobs) == EXISTING_SHARED_CHECKSUM
+    assert set(ARCHIVE_CHANGED) == set(ARCHIVE_DEFAULTS)
+
+
+def test_the_archive_knobs_default_without_entering_the_stored_config_or_the_manifest_tuning(tmp_path):
+    cfg = load_config(write_config(tmp_path))
+    assert vars(cfg.archive_knobs) == ARCHIVE_DEFAULTS and ARCHIVE_DEFAULTS["archive_mb_per_s"] == 12.0
+    assert not set(ARCHIVE_DEFAULTS) & set(cfg.raw["operations"])
+    assert not set(ARCHIVE_DEFAULTS) & set(vars(cfg.tuning))
+
+
+def test_changed_archive_knobs_keep_the_checksum_and_take_effect(tmp_path):
+    base = load_config(write_config(tmp_path))
+    cfg = load_config(_rewrite(tmp_path, lambda d: d["operations"].update(ARCHIVE_CHANGED)))
+    assert cfg.checksum == base.checksum and vars(cfg.archive_knobs) == ARCHIVE_CHANGED
+    assert vars(cfg.tuning) == TUNING_DEFAULTS
+
+
+@pytest.mark.parametrize("key, value", [("archive_mb_per_s", -1), ("archive_mb_per_s", "fast"), ("archive_mb_per_s", True),
+                                        ("archive_escalate_gb", -5), ("archive_escalate_gb", "20")])
+def test_a_bad_archive_knob_value_is_refused(tmp_path, key, value):
+    with pytest.raises(ConfigError, match=key):
+        load_config(_rewrite(tmp_path, lambda d: d["operations"].update({key: value})))

@@ -1,11 +1,13 @@
 """CLI: ``python -m scanner.internet {preflight|plan|run|campaign|favicon-refetch|selftest} --config FILE``
-(``stage-worker`` is started by ``campaign --decoupled``, not by hand)
+(``stage-worker`` and ``archive-worker`` are started by ``campaign --decoupled``, not by hand)
 and ``python -m scanner.internet export-csv RUN_DIR [--out FILE]``; ``status CAMPAIGN_DIR [--json]`` summarises a campaign.
 
 Exit codes: 0 complete, 2 refused (config, approval, preflight, confirmation, or a prior run of this config),
 3 run error, 4 run finished but found zero responsive endpoints, 5 run ended early or with stage errors
 (outputs are partial and flagged), 6 campaign stopped before a shard for lack of free disk (resume with the same command).
 `stage-worker` also exits 75 ("start me again in a fresh process"), which the coordinator restarts without counting an attempt.
+`archive-worker` exits 0 when the shard was copied, checked and removed from the active disk, 3 when the shard may not be exported or
+the copy did not verify, 4 for any other error; the coordinator reads its result file and treats a non-zero exit as a failed archive.
 """
 from __future__ import annotations
 
@@ -419,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scanner.internet")
     ap.add_argument("command", choices=("preflight", "plan", "run", "campaign", "favicon-refetch", "selftest", "export-csv", "compact", "prune-raw",
                                     "favicon-stage", "export-network", "import-favicons", "export-shard", "limiterd", "status",
-                                    "stage-worker") + SETTINGS_COMMANDS)
+                                    "stage-worker", "archive-worker") + SETTINGS_COMMANDS)
     ap.add_argument("run_dir", nargs="?", type=Path, help="export-csv, compact, prune-raw, export-shard: the finished run; "
                     "favicon-stage, export-network, import-favicons: a network-only run; status: the campaign directory")
     ap.add_argument("dest", nargs="?", type=Path, help="export-network: new directory for the copy; import-favicons: the favicon run "
@@ -522,7 +524,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stage", choices=("zmap", "network", "favicon"), help="stage-worker: the stage to run (started by the coordinator)")
     ap.add_argument("--stage-run-dir", "--run-dir", dest="stage_run_dir", type=Path, help="stage-worker: the shard's run directory")
     ap.add_argument("--zmap-lock-fd", type=int, help="stage-worker: inherited descriptor of zmap.lock, held by ZMap while it sweeps")
-    ap.add_argument("--parent-pid", type=int, help="stage-worker: pid of the coordinator; the worker ends with it")
+    ap.add_argument("--parent-pid", type=int, help="stage-worker, archive-worker: pid of the coordinator; the worker ends with it")
+    ap.add_argument("--result", type=Path, metavar="FILE", help="archive-worker: file the worker writes its result record to")
+    ap.add_argument("--control", type=Path, metavar="FILE",
+                    help="archive-worker: file the coordinator writes {\"mode\": \"normal\"} to when the worker must run at full speed")
+    ap.add_argument("--require-compaction", action="store_true",
+                    help="archive-worker: compact a shard that is not compacted yet, and refuse it when that does not work")
+    ap.add_argument("--rate-mb-s", type=float, default=0.0, metavar="MB",
+                    help="archive-worker: bound on the MB per second written to and read back from the destination (0 = no bound)")
     ap.add_argument("--retry-failed", action="store_true",
                     help="campaign --decoupled: give stages that failed in an earlier run fresh attempts (without it they stay failed "
                          "and the campaign ends at once)")
@@ -546,13 +555,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="export-shard: after every check passed, remove the exported files from the source (a stub stays)")
     ap.add_argument("--archive-to", type=Path, metavar="DIR",
                     help="campaign: when the output disk runs low, export finished shards to DIR (verified before any removal). With --decoupled "
-                         "the output root is the fast disk, DIR the slow one: shards are exported when a start is held back by the "
-                         "operations.min_free_gb floor, and an export that fails pauses the starts until it works again")
+                         "the output root is the fast disk, DIR the slow one: a background process (archive-worker) copies finished shards, one at a time, at low priority and a bounded rate "
+                         "(operations.archive_mb_per_s), and an archive that fails pauses the starts until it works again")
     ap.add_argument("--archive-remove-source", action="store_true",
                     help="campaign: with --archive-to, remove the exported files from the output disk once verified")
     ap.add_argument("--archive-when-free-gb-below", type=float, default=None, metavar="GB",
                     help="campaign: with --archive-to, export when less than this is free (default: less than a shard start needs; with --decoupled "
-                         "also when the min_free_gb floor holds a start back)")
+                         "the default is to archive every finished shard at once, and this option limits it to the times when less than this "
+                         "is free or the min_free_gb floor holds a start back)")
     args = ap.parse_args(argv)
 
     if args.command in SETTINGS_COMMANDS:
@@ -600,6 +610,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"REFUSED: raw/ was not removed ({result['reason']})", file=sys.stderr)
             return 2
         return 0
+    if args.command == "archive-worker":
+        if args.run_dir is None or args.dest is None or args.result is None:
+            print("REFUSED: archive-worker needs RUN_DIR, DEST and --result", file=sys.stderr)
+            return 2
+        from scanner.internet import archive, supervisor
+        if not supervisor._die_with_parent(args.parent_pid):
+            print("the coordinator is gone; not starting", file=sys.stderr)
+            return archive.EXIT_FAILED
+        return archive.run_worker(args.run_dir, args.dest, args.result, control_path=args.control, rate_mb_per_s=args.rate_mb_s,
+                                  remove_source=args.remove_source, require_compaction=args.require_compaction,
+                                  log=lambda text: print(text, flush=True))
     if args.command == "export-network":
         if args.run_dir is None or args.dest is None:
             ap.error("export-network needs RUN_DIR and OUT_DIR")

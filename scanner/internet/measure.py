@@ -504,7 +504,7 @@ class Measurements:
                 else:
                     continue
                 size = entry.get("disk_bytes")
-                groups[kind].append(int(size) if isinstance(size, (int, float)) else None)
+                groups[kind].append(int(size) if isinstance(size, (int, float)) and size > 0 else None)      # 0: not measured yet
         except Exception as exc:
             self._read_failed("capacity_5min", exc)
             return

@@ -7,6 +7,7 @@ the clock is injected, so nothing here depends on the machine or on real time.
 import csv
 import json
 import re
+import signal
 from collections import namedtuple
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 from scanner.internet import campaign, coordinator
 from scanner.internet import config as config_mod
 from scanner.internet.config import TUNING_DEFAULTS, TUNING_KEYS, config_checksum, load_config
-from tests.test_coordinator import Cluster, make_cfg, fake_roots, run, state_of    # noqa: F401  (fake_roots is a fixture)
+from tests.test_coordinator import Cluster, FakeArchive, make_cfg, fake_roots, run, state_of    # noqa: F401  (fake_roots is a fixture)
 from tests.test_scale import _cfg
 
 GIB = 1 << 30
@@ -36,12 +37,11 @@ def shard_of(run_dir):
 
 
 class Ssd:
-    """Free space and shard sizes of a disk that the fake stage workers fill and the fake export empties."""
+    """Free space and shard sizes of a disk that the fake stage workers fill and the fake archive process empties."""
 
     def __init__(self, cluster, total_gb, other_gb=0.0, finished_gb=5.0):
         self.cluster, self.total, self.other, self.finished = cluster, total_gb * GIB, other_gb * GIB, finished_gb * GIB
         self.sizes, self.archived = {}, set()
-        self.fail_exports = 0
         self.exports, self.min_free = [], total_gb * GIB
 
     def free(self):
@@ -73,15 +73,11 @@ class Ssd:
             self.sizes[shard] = int(gb * GIB)
         self.min_free = min(self.min_free, self.free())
 
-    def export(self, run_dir, dest, *, remove_source=False, log=None):
-        if self.fail_exports > 0:
-            self.fail_exports -= 1
-            raise OSError("the destination is not available")
-        shard = shard_of(run_dir)
-        self.exports.append(shard)
-        self.archived.add(shard)
-        self.sizes[shard] = 0
-        return {"destination": str(Path(dest) / Path(run_dir).name), "removed_source": remove_source, "bytes": int(self.finished)}
+    def archived_by(self, proc):
+        """What a finished archive process does to the disk: the shard's files are gone."""
+        self.exports.append(proc.shard)
+        self.archived.add(proc.shard)
+        self.sizes[proc.shard] = 0
 
 
 @pytest.fixture
@@ -90,9 +86,8 @@ def world(tmp_path, monkeypatch):
         cfg = load_config(_cfg(tmp_path, sample={"fraction": 0.0001, "seed": 4, "shards": shards}, operations=cfg_ops))
         cluster = Cluster(cfg, durations=durations)
         ssd = Ssd(cluster, total_gb, other_gb)
-        ssd.fail_exports = fail_exports
         clock = Clock()
-        monkeypatch.setattr(campaign.archive_mod, "export_shard", ssd.export)
+        ssd.archive = FakeArchive(cluster, clock, polls=2, fail=fail_exports, on_done=ssd.archived_by)
 
         def go(hook=None, archive=True, **kw):
             def sleep(_):
@@ -100,7 +95,8 @@ def world(tmp_path, monkeypatch):
                 if hook:
                     hook(ssd, clock)
                 clock.now += 60.0
-            policy = campaign.ArchivePolicy(tmp_path / "hdd", remove_source=True) if archive else None
+            policy = archive if isinstance(archive, campaign.ArchivePolicy) else (
+                campaign.ArchivePolicy(tmp_path / "hdd", remove_source=True) if archive else None)
             kw = {"network_workers": 3, "favicon_workers": 3, **kw}
             return run(cfg, cluster, tmp_path, sleep=sleep, archive=policy, clock=clock, disk_usage=ssd.usage, size_of=ssd.size_of, **kw)
         return cfg, cluster, ssd, clock, go
@@ -328,8 +324,8 @@ def test_finished_shards_are_exported_when_a_start_is_held_back_and_the_start_th
     assert result["complete"] and ssd.exports and ssd.min_free >= FLOOR * GIB
     moves = rows(cfg, "moves.csv")
     assert [m["outcome"] for m in moves] == ["done"] * len(ssd.exports)
-    assert all(m["kind"] == "archive" and m["note"] == "source removed" and m["bytes"] == str(5 * GIB) for m in moves)
-    assert all(float(m["seconds"]) == 0.0 for m in moves)             # the injected clock does not move during an export
+    assert all(m["kind"] == "archive" and m["note"].startswith("source removed") and m["bytes"] == str(5 * GIB) for m in moves)
+    assert all(float(m["seconds"]) > 0.0 for m in moves)              # the seconds are the child's own, not the pass of the loop
 
 
 def test_a_failing_archive_pauses_the_starts_and_they_resume_when_it_works_again(world):
@@ -361,7 +357,7 @@ def test_nothing_starts_while_an_export_fails_and_the_retry_waits_five_minutes(w
     real = cluster.spawn
 
     def spawn(cmd, fds):
-        if seen["fail_at"] is not None and seen["retry_at"] is None:
+        if seen["fail_at"] is not None and seen["retry_at"] is None and "stage-worker" in cmd:
             starts_after_failure.append(cmd)
         return real(cmd, fds)
     cluster.spawn = spawn
@@ -400,23 +396,22 @@ def test_an_unreadable_disk_ends_the_campaign_resumable_and_it_goes_on_when_the_
     assert go(archive=False)["complete"]
 
 
-def test_a_stop_request_is_served_between_two_exports(world, monkeypatch):
-    cfg, cluster, ssd, clock, go = world(shards=10, total_gb=135, fail_exports=1, durations={**{("favicon", i): 8 for i in range(10)},
-                                                                               **{("network", i): 3 for i in range(10)}})
-    armed = {"at": None}
-    real = ssd.export
+def test_a_stop_request_is_served_while_the_archive_process_runs(world):
+    cfg, cluster, ssd, clock, go = world(shards=10, total_gb=135, durations={**{("favicon", i): 8 for i in range(10)},
+                                                                              **{("network", i): 3 for i in range(10)}})
+    ssd.archive.polls = 400                                        # a long copy: the stop arrives while it runs
+    real = ssd.archive.spawn
 
-    def export(run_dir, dest, **kw):
-        waiting = len([e for e in cluster.events if e[:2] == ("done", "favicon")]) - len(ssd.exports)
-        if armed["at"] is None and waiting >= 2:                         # two shards wait: ask for a stop during the first export
-            armed["at"] = len(ssd.exports)
-            Path(cfg.kill_switch_file).parent.mkdir(parents=True, exist_ok=True)
-            Path(cfg.kill_switch_file).write_text("stop")
-        return real(run_dir, dest, **kw)
-    monkeypatch.setattr(campaign.archive_mod, "export_shard", export)
+    def spawn(cmd, fds):
+        proc = real(cmd, fds)
+        Path(cfg.kill_switch_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(cfg.kill_switch_file).write_text("stop")
+        return proc
+    cluster.archive_spawn = spawn
     result = go(network_workers=3, favicon_workers=3)
-    assert armed["at"] is not None
-    assert result["stopped"]["reason"] == "kill_switch" and len(ssd.exports) == armed["at"] + 1      # the second one waited for the loop
+    assert result["stopped"]["reason"] == "kill_switch"
+    assert len(ssd.archive.procs) == 1 and ssd.archive.procs[0].signals == [signal.SIGTERM]      # it was asked to end, nothing waited for it
+    assert not decisions(cfg, "archive_failed") and not rows(cfg, "moves.csv")                    # an interrupted copy is not a fault
 
 
 def test_the_older_between_shards_floor_still_triggers_the_export(world, monkeypatch):
@@ -424,7 +419,7 @@ def test_the_older_between_shards_floor_still_triggers_the_export(world, monkeyp
     cfg, cluster, ssd, clock, go = world(shards=3, total_gb=100, min_free_gb=10, min_free_gb_between_shards=97)
     monkeypatch.setattr(shutil, "disk_usage", ssd.usage)
     result = go(network_workers=1, favicon_workers=1)
-    assert result["complete"] and ssd.exports
+    assert result["complete"] and ssd.exports, result["stopped"]
 
 
 def test_a_pause_recorded_by_an_earlier_coordinator_is_closed_at_the_next_start(world):

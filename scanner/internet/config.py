@@ -112,6 +112,7 @@ class ScanConfig:
     ct_names: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(enabled=False, names_file=None, max_names_per_domain=50, max_domains_per_endpoint=8, names_sha256=None))
     tuning: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**TUNING_DEFAULTS))    # operations.* knobs, see TUNING_DEFAULTS
     measure: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**MEASURE_DEFAULTS))  # operations.log_* switches, see MEASURE_DEFAULTS
+    archive_knobs: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(**ARCHIVE_DEFAULTS))   # operations.archive_* knobs, see ARCHIVE_DEFAULTS
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -181,6 +182,18 @@ MEASURE_DEFAULTS: dict[str, bool] = {
 }
 MEASURE_KEYS = tuple(MEASURE_DEFAULTS)
 
+# The background archive process (``archive.py``, started by the decoupled coordinator). Like the tuning knobs they stay out of the
+# checksum and of the stored config; they are kept apart from TUNING_DEFAULTS because the manifest of every shard records the
+# tuning values and a new key there would change every manifest.
+#   archive_mb_per_s: bound on the bytes per second the process writes to, and reads back from, the archive disk (0 = no bound).
+#     An estimate: a rotating disk sustains about 100 to 200 MB/s of sequential transfer; at an assumed 120 MB/s a stream of
+#     12 MB/s keeps that disk about 10 % busy from the archive alone. The write and the read-back each run at this rate, one
+#     after the other, so the load never adds up.
+#   archive_escalate_gb: when the free space on the disk of the active shards is below min_free_gb plus this many GB, the process
+#     runs at normal priority without the bound until the space is back.
+ARCHIVE_DEFAULTS: dict[str, float] = {"archive_mb_per_s": 12.0, "archive_escalate_gb": 20.0}
+ARCHIVE_KEYS = tuple(ARCHIVE_DEFAULTS)
+
 HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
     "measurement": ("zgrab_senders", "zgrab_parallel_batches", "zgrab_batch_size", "limiter_socket",
                     "zmap_source_ports"),
@@ -189,7 +202,7 @@ HOST_DERIVED_KEYS: dict[str, tuple[str, ...]] = {
                 "prefetch", "fast_jobs"),
     # How long a stage may go without a sign of progress before it is aborted. It decides when a run is stopped, not
     # what it measures, and a host with slower disks needs a longer limit than a fast one.
-    "operations": ("stall_minutes", *TUNING_KEYS, *MEASURE_KEYS),
+    "operations": ("stall_minutes", *TUNING_KEYS, *MEASURE_KEYS, *ARCHIVE_KEYS),
     # The live exclusions overlay: an opt-out must take effect without starting a new campaign.
     "target_policy": ("exclusions_overlay_file",),
     # The CT name list sits at a different path on each host; the manifest records the file's SHA-256.
@@ -249,6 +262,15 @@ def _number(value: Any, name: str) -> Any:
 def _measure(ops: dict[str, Any]) -> SimpleNamespace:
     """The operations.log_* stream switches with their defaults filled in."""
     return SimpleNamespace(**{key: _bool(ops.get(key, default), f"operations.{key}") for key, default in MEASURE_DEFAULTS.items()})
+
+
+def _archive_knobs(ops: dict[str, Any]) -> SimpleNamespace:
+    """The operations.archive_* knobs with their defaults filled in."""
+    get = lambda key: ops.get(key, ARCHIVE_DEFAULTS[key])      # noqa: E731
+    return SimpleNamespace(
+        archive_mb_per_s=_float(_number(get("archive_mb_per_s"), "operations.archive_mb_per_s"), "operations.archive_mb_per_s", 0.0, 10**5),
+        archive_escalate_gb=_float(_number(get("archive_escalate_gb"), "operations.archive_escalate_gb"), "operations.archive_escalate_gb", 0.0, 10**6),
+    )
 
 
 def _tuning(ops: dict[str, Any]) -> SimpleNamespace:
@@ -596,7 +618,7 @@ def load_config(path: Path, *, base_dir: Path | None = None, require_approval: b
         raise ConfigError("fetch.user_agent must embed the transparency contact or info URL")
     out = _section(raw, "output", {"dir", "max_listed_targets", "compact", "prune_raw_keep_every"}, {"dir"})
     ops = _section(raw, "operations", {"kill_switch_file", "egress_check_seconds", "min_free_mib", "min_free_gb_between_shards", "stall_minutes",
-                                                 *TUNING_KEYS, *MEASURE_KEYS},
+                                                 *TUNING_KEYS, *MEASURE_KEYS, *ARCHIVE_KEYS},
                    {"kill_switch_file"})
     bins = _section({"binaries": raw.get("binaries") or {}}, "binaries", {"zmap", "zgrab2", "zdns"}, set())
 
@@ -621,6 +643,7 @@ def load_config(path: Path, *, base_dir: Path | None = None, require_approval: b
         stall_minutes=_int(ops.get("stall_minutes", 30), "operations.stall_minutes", 0, 10**5),
         tuning=_tuning(ops),
         measure=_measure(ops),
+        archive_knobs=_archive_knobs(ops),
         exclusions_overlay_file=rel(tp["exclusions_overlay_file"]) if tp.get("exclusions_overlay_file") else None,
         exclusions_file=excl_file, exclusions_sha256=str(tp["exclusions_sha256"]).lower(),
         approval_file=rel(tp["approval_file"]),

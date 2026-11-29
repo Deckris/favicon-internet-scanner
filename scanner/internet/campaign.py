@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -328,6 +329,91 @@ def lookahead_full(shards: dict[int, dict[str, Any]], limit: int) -> bool:
     return limit > 0 and lookahead_waiting(shards) >= limit
 
 
+class SizePending(Exception):
+    """The size asked for is not measured yet (a background measurement is under way)."""
+
+
+class BackgroundSizer:
+    """Measure the size of directory trees on one daemon thread, so that the coordinator loop never walks a tree.
+
+    ``request(path)`` queues a measurement (a path already waiting is not queued twice), ``peek(path)`` returns the latest
+    value or None, and calling the object returns the latest value after asking for a fresh one, or raises ``SizePending``
+    when there is none yet. A value is therefore at most one refresh interval old; the gate treats an old size of a growing
+    shard as too little held, which reserves too much and never too little. ``forget(path)`` drops the value of a path whose
+    tree has changed for good (a shard that finished): a walk that is under way for it is discarded when it ends (a generation
+    counter), so a figure taken before the change is never stored afterwards. The thread only reads file sizes (``lstat``,
+    which gives up the interpreter lock), so it does not hold the loop up.
+    """
+
+    def __init__(self, measure: Callable[[Any], int] = outputs.tree_bytes) -> None:
+        self.measure = measure
+        self._cond = threading.Condition()
+        self._values: dict[str, int] = {}
+        self._gen: dict[str, int] = {}
+        self._queue: list[str] = []
+        self._current: str | None = None
+        self._closed = False
+        self._thread: threading.Thread | None = None
+
+    def request(self, path: Any) -> None:
+        key = str(path)
+        with self._cond:
+            if self._closed or key in self._queue:
+                return
+            self._queue.append(key)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="size-measure", daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def forget(self, path: Any) -> None:
+        key = str(path)
+        with self._cond:
+            self._values.pop(key, None)
+            self._gen[key] = self._gen.get(key, 0) + 1
+
+    def peek(self, path: Any) -> int | None:
+        with self._cond:
+            return self._values.get(str(path))
+
+    def __call__(self, path: Any) -> int:
+        self.request(path)
+        value = self.peek(path)
+        if value is None:
+            raise SizePending(str(path))
+        return value
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                key = self._queue.pop(0)
+                gen = self._gen.get(key, 0)
+                self._current = key
+            try:
+                value = int(self.measure(Path(key)))
+            except Exception:
+                value = None
+            with self._cond:
+                self._current = None
+                if value is not None and self._gen.get(key, 0) == gen:
+                    self._values[key] = value
+                self._cond.notify_all()
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """Block until every queued measurement has finished (for tests and for a clean end)."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._queue and self._current is None, timeout)
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
 @dataclass(frozen=True)
 class SpaceVerdict:
     """The answer of ``SpaceGate.admit``: may this stage start, and the numbers behind it (bytes)."""
@@ -420,6 +506,8 @@ class SpaceGate:
         self._measured += 1
         try:
             value = int(self.size_of(Path(entry["run_dir"])))
+        except SizePending:
+            return cached[2] if cached else 0              # measured in the background; asked again in the next pass, nothing is cached yet
         except Exception:
             value = cached[2] if cached else 0
         self._sizes[i] = (phase, now, value)
@@ -473,7 +561,11 @@ def _low_disk(cfg: Any, state: dict[str, Any], archive: ArchivePolicy) -> bool:
 
 
 def archive_candidates(state: dict[str, Any]) -> list[int]:
-    """Shards that finished and have not been exported yet (oldest first), whose run directory is still there."""
+    """Shards that finished and have not been exported yet (oldest first), whose run directory is still there.
+
+    This is the definition of "exportable" for every archive path. In the decoupled campaign a shard is ``complete`` only after
+    its favicon stage ended with exit 0, and that worker compacts the outputs before it exits, so a complete shard is
+    finished and compacted (a compaction that failed is only logged by the worker; the shard is then archived as it stands)."""
     out = []
     for key in sorted(state["shard_states"], key=int):
         entry = state["shard_states"][key]
@@ -708,8 +800,12 @@ def record_failure(entry: dict[str, Any], i: int, exc: BaseException) -> dict[st
     return {"shard": i, "reason": "crashed", "detail": entry["error"]}
 
 
-def record_finished(entry: dict[str, Any], i: int, run_dir: Path) -> dict[str, Any] | None:
-    """Copy the outcome of a finished shard run from its manifest into the state entry; returns why the campaign must stop, if it must."""
+def record_finished(entry: dict[str, Any], i: int, run_dir: Path,
+                    size_of: Callable[[Any], int] = outputs.tree_bytes) -> dict[str, Any] | None:
+    """Copy the outcome of a finished shard run from its manifest into the state entry; returns why the campaign must stop, if it must.
+
+    ``size_of`` measures the run directory for ``disk_bytes``; the coordinator passes a function that returns 0 and fills the
+    size in later from its background measurement, so that the walk does not run in its loop."""
     manifest = json.loads((Path(run_dir) / "manifest.json").read_text(encoding="utf-8"))
     entry.update(run_dir=str(run_dir), finished_at=datetime.now(UTC).isoformat(), abort_reason=manifest.get("abort_reason"),
                  elapsed_seconds=manifest.get("elapsed_seconds"))
@@ -719,11 +815,11 @@ def record_finished(entry: dict[str, Any], i: int, run_dir: Path) -> dict[str, A
         return {"shard": i, "reason": "zero_responsive", "detail": "no endpoint answered although every tool ran cleanly"}
     if manifest.get("complete"):
         entry["status"] = "complete"
-        entry["disk_bytes"] = outputs.tree_bytes(run_dir)
+        entry["disk_bytes"] = size_of(run_dir)
         return None
     if manifest.get("network_done") and not manifest.get("zero_responsive"):
         entry["status"] = "network_done"
-        entry["disk_bytes"] = outputs.tree_bytes(run_dir)
+        entry["disk_bytes"] = size_of(run_dir)
         return None
     entry["status"] = "incomplete"
     return {"shard": i, "reason": manifest.get("abort_reason") or "stage_errors", "detail": manifest.get("stage_errors")}

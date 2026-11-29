@@ -44,10 +44,19 @@ wins. ``operations.min_free_mib`` is neither: it stops a stage that is already r
 The gate reserves by phase estimates minus the bytes a shard already holds (``config.SPACE_*_GB``) and leaves room for the later stages of
 the shard it starts (the anti-stall rule, see ``campaign.SpaceGate``). A start that is refused stays pending and uses no attempt; the
 refusal is a ``pause`` row in ``decisions.csv`` and a log line, and the matching ``resume`` row follows when starts are admitted again.
-With ``--archive-to`` the coordinator exports finished shards (oldest first, inside its loop) while a start is held back, and an export
-that fails pauses every start (reason ``archive_failed``) until a retry, every ``ARCHIVE_RETRY_SECONDS``, works; running stages are never
-interrupted by a pause. With nothing running, nothing to export and the floor still holding the next start back, the campaign ends
-resumable with reason ``disk``.
+With ``--archive-to`` a separate child process (``archive-worker``, ``archive.run_worker``) copies finished shards to the archive disk,
+oldest first and one at a time, reads the copy back, renames it into place and only then removes the shard from the active disk; the
+coordinator loop never copies, reads back or measures anything for it. The child is started through the same ``spawn`` helper as the stage
+workers (own session, death signal tied to the coordinator). It runs at the lowest CPU priority and with its transfers bounded to
+``operations.archive_mb_per_s`` (``ionice`` classes act only under the BFQ scheduler, so they cannot be relied on); when the free space of the
+disk of the active shards falls below ``min_free_gb`` plus ``operations.archive_escalate_gb``, or every stage is done, the coordinator
+writes ``archive/control.json`` and the child runs at normal priority without the bound. The coordinator owns the campaign state: when
+the child ends it reads ``archive/result.json`` and writes ``archived_to`` itself, together with the ``moves.csv`` row (real bytes
+and seconds). A child that fails (exit code, a copy that does not verify, a full destination) is an archive fault: every start is
+held (reason ``archive_failed``) until a retry, every ``ARCHIVE_RETRY_SECONDS``, works; running stages are never interrupted by a pause.
+A coordinator that starts and finds a child of an earlier coordinator still running ends it and repeats the shard (the partial copy is
+reused, file by file, after it has been read back). With nothing running, nothing to export and the floor still holding the next start
+back, the campaign ends resumable with reason ``disk``.
 
 ZMap look-ahead (``operations.lookahead_shards``, K; default 6, 0 or less means no cap). A shard *waits for its network stage* when its
 sweep is done, its network stage is pending (not running, not done) and none of its stages has failed (``campaign.waiting_for_network``).
@@ -120,6 +129,8 @@ RUN_DIR = Path("/run/scanner")
 HEARTBEAT_SECONDS = 60.0              # stage heartbeats and the periodic write of campaign.json; events write at once
 EGRESS_UNKNOWN_LIMIT = 3        # consecutive failed egress lookups tolerated before a sweep start is given up on
 STOP_GRACE_SECONDS = 120.0
+ARCHIVE_DIR = "archive"               # in the campaign directory: worker.json, control.json, result.json of the archive child
+ARCHIVE_ESCALATE_RELAX_GB = 10.0      # the child goes back to low priority only when the free space is this much above the line that escalated it
 
 
 def _now() -> str:
@@ -297,6 +308,13 @@ def stage_command(cfg: Any, config_path: Path, stage: str, shard: int, run_dir: 
     if overlay:                                             # a command-line overlay is not in the config file the worker loads
         cmd += ["--exclusions-overlay", str(overlay)]
     return cmd + list(extra_args)
+
+
+def archive_command(run_dir: Path, dest: Path, result: Path, control: Path, rate_mb_per_s: float, remove_source: bool,
+                    require_compaction: bool = False) -> list[str]:
+    cmd = [sys.executable, "-m", "scanner.internet", "archive-worker", str(run_dir), str(dest), "--result", str(result),
+           "--control", str(control), "--rate-mb-s", repr(float(rate_mb_per_s)), "--parent-pid", str(os.getpid())]
+    return cmd + (["--remove-source"] if remove_source else []) + (["--require-compaction"] if require_compaction else [])
 
 
 def _spawn_process(cmd: list[str], pass_fds: tuple[int, ...]) -> subprocess.Popen:
@@ -477,6 +495,33 @@ def run_decoupled(cfg: Any, *, config_path: Path, confirm: str | None = None, lo
         lock.unlink(missing_ok=True)
 
 
+def end_old_archive_worker(adir: Path, alive: Callable[[int | None], bool], sleep: Callable[[float], None], log: Callable[[str], None],
+                           meas: Any) -> None:
+    """A coordinator that starts may find the archive child of an earlier one still running (the death signal did not arrive, or
+    the platform has none). Policy: end it and repeat the shard. A copy is cheap to resume (a file that is already in the partial
+    directory is kept only after it was read back and matched), while adopting a child would mean trusting a process that no
+    longer reports to anyone. The record, control and result files of the child are removed either way."""
+    record_file = adir / "worker.json"
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = None
+    if isinstance(record, dict) and owner_alive(record, alive):
+        pid = record.get("owner_pid")
+        log(f"[coordinator] the archive process {pid} of an earlier coordinator is still running (shard {record.get('shard')}); "
+            "ending it, the copy is repeated")
+        _kill_tree(SimpleNamespace(pid=pid, kill=lambda: None))
+        for _ in range(100):
+            if not alive(pid):
+                break
+            sleep(0.1)
+        else:
+            raise campaign.CampaignLocked(f"archive process {pid} of an earlier coordinator did not end")
+        meas.decision(record.get("shard"), None, "archive_killed", "an archive process of an earlier coordinator was ended", pid=pid)
+    for name in ("worker.json", "control.json", "result.json"):
+        (adir / name).unlink(missing_ok=True)
+
+
 def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, log: Callable[[str], None], n_workers: int, f_workers: int,
                 archive: Any, spawn: Callable[[list[str], tuple[int, ...]], Any], tick: float, sleep: Callable[[float], None],
                 alive: Callable[[int | None], bool], egress: Callable[[Any], str | None], max_attempts: int,
@@ -538,6 +583,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                                         proc_root=proc_root, sys_root=sys_root)
     for i, name, attempt_no in orphans:
         meas.orphan_attempt(i, name, attempt_no)
+    if archive is not None:
+        end_old_archive_worker(cdir / ARCHIVE_DIR, alive, sleep, log, meas)
     tuning = getattr(cfg, "tuning", None)
     hang_cap = getattr(tuning, "hung_stage_restarts", 3)
     memory_cap = getattr(tuning, "memory_kill_restarts", 3)
@@ -545,12 +592,21 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                                 ignore_limiter_outage=getattr(tuning, "hang_ignores_limiter_outage", True), proc_root=proc_root, clock=clock)
     dog_probe: dict[str, Any] = {"at": float("-inf"), "problem": None}
     dog_failed = False
-    space = campaign.SpaceGate(shards, floor_gb=getattr(tuning, "min_free_gb", 60), path=cfg.output_dir, usage=disk_usage, size_of=size_of,
-                               clock=clock, max_measures_per_pass=1)
+    # the default size function walks trees: it runs on a background thread, never in this loop (an injected one is called as it is)
+    sizer = campaign.BackgroundSizer(size_of) if size_of is outputs.tree_bytes else None
+    space = campaign.SpaceGate(shards, floor_gb=getattr(tuning, "min_free_gb", 60), path=cfg.output_dir, usage=disk_usage,
+                               size_of=sizer or size_of, clock=clock, max_measures_per_pass=None if sizer else 1)
+    knobs = getattr(cfg, "archive_knobs", None)
+    archive_rate = float(getattr(knobs, "archive_mb_per_s", 12.0))
+    archive_escalate_gb = float(getattr(knobs, "archive_escalate_gb", 20.0))
+    adir = cdir / ARCHIVE_DIR
+    arch_last: dict[str, Any] = {"shard": None, "run_dir": None}    # the shard the child is working on
+    # the one archive child at a time, the mode written for it, and whether a child ended in this pass of the loop (what the
+    # sweep gate saw before it ended is out of date, so such a pass never ends the campaign for lack of space)
+    arch: dict[str, Any] = {"job": None, "mode": "idle", "ended": False}
     archive_fault: dict[int, dict[str, Any]] = {}      # shard -> failures, last error, retry_at: exports that failed and are tried again
     space_hold: dict[str, Any] = {"reason": None, "start": None, "verdict": None}     # what held a start back in this pass of the loop
     space_state: dict[str, Any] = {"reason": (state.get("space_gate") or {}).get("paused")}     # the pause in force: None, "floor" or "archive_failed"
-    space_pass_exports = {"n": 0}                       # exports and failed exports in this pass of the loop: one per pass
     lookahead = int(getattr(tuning, "lookahead_shards", 0) or 0)      # the ZMap look-ahead cap; 0 or less: no cap
     look_held = {"on": False}                           # a sweep is held back by the cap right now (its own pause, never a space hold)
     look_gate: dict[str, Any] = {"limit": lookahead, "paused": None,       # a restarted coordinator holds nothing yet
@@ -583,6 +639,10 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 with contextlib.suppress(OSError):
                     if j.proc.poll() is None:
                         j.proc.send_signal(signal.SIGTERM)
+            if arch["job"] is not None:
+                with contextlib.suppress(OSError):
+                    if arch["job"].proc.poll() is None:
+                        arch["job"].proc.send_signal(signal.SIGTERM)
 
     def on_signal(signum: int, _frame: Any) -> None:
         ask_stop("interrupt", f"signal {signum}")
@@ -648,7 +708,12 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             entry["status"] = derive_status(entry["stages"])
             log(f"[coordinator] shard {i + 1}/{cfg.shards} {name} done")
             if name == "favicon":
-                stop = campaign.record_finished(entry, i, Path(entry["run_dir"]))
+                if sizer is None:
+                    stop = campaign.record_finished(entry, i, Path(entry["run_dir"]))
+                else:                                   # the size follows from a fresh background measurement of the finished tree
+                    stop = campaign.record_finished(entry, i, Path(entry["run_dir"]), size_of=lambda _p: 0)
+                    sizer.forget(entry["run_dir"])      # what was measured while the stage ran is out of date
+                    sizer.request(entry["run_dir"])
                 if stop:
                     _stop_for(i, name, stop["reason"], str(stop.get("detail")))
                 else:
@@ -872,12 +937,11 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             hold("floor", i, name, verdict)
         return verdict.ok
 
-    def export_failed(key: int, exc: BaseException) -> None:
-        space_pass_exports["n"] += 1
+    def export_failed(key: int, error: str, seconds: float | None = None) -> None:
         fault = archive_fault.setdefault(key, {"failures": 0, "alerted": False})
-        fault.update(failures=fault["failures"] + 1, error=f"{type(exc).__name__}: {exc}"[:300], retry_at=clock() + ARCHIVE_RETRY_SECONDS)
+        fault.update(failures=fault["failures"] + 1, error=error[:300], retry_at=clock() + ARCHIVE_RETRY_SECONDS)
         entry = state["shard_states"].get(str(key), {})
-        meas.move(key, "archive", entry.get("run_dir"), archive.dest, None, None, "failed", fault["error"])
+        meas.move(key, "archive", entry.get("run_dir"), archive.dest, None, seconds, "failed", fault["error"])
         meas.decision(key, None, "archive_failed", fault["error"], failures=fault["failures"], retry_in_seconds=ARCHIVE_RETRY_SECONDS)
         log(f"[coordinator] the archive of shard {key + 1}/{cfg.shards} failed ({fault['error']}); no stage starts until it works "
             f"(try {fault['failures']}, next try in {ARCHIVE_RETRY_SECONDS:.0f} s)")
@@ -886,36 +950,147 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             write_alert(f"the archive of shard {key + 1}/{cfg.shards} failed {fault['failures']} times in a row ({fault['error']}); "
                         "no stage starts while it fails")
 
-    def exported(key: int, run_dir: Path, destination: str, nbytes: int | None, seconds: float) -> None:
+    def exported(key: int, result: dict[str, Any]) -> None:
+        """The archive child finished a shard: the coordinator, which holds the campaign lock, records it."""
         nonlocal dirty
+        entry = state["shard_states"][str(key)]
+        removed = bool(result.get("removed_source"))
+        entry.update(archived_to=result["destination"], archived_at=datetime.now(UTC).isoformat(), source_removed=removed)
+        if not entry.get("disk_bytes") and result.get("bytes"):
+            entry["disk_bytes"] = int(result["bytes"])          # the size the child copied, when no measurement has arrived
         dirty = True
-        space_pass_exports["n"] += 1
         archive_fault.pop(key, None)
-        meas.move(key, "archive", str(run_dir), destination, nbytes, seconds, "done",
-                  "source removed" if archive.remove_source else "source kept")
+        meas.move(key, "archive", entry.get("run_dir"), result["destination"], result.get("bytes"), result.get("seconds"), "done",
+                  ("source removed" if removed else "source kept") + ("; ran at normal priority" if result.get("escalated") else ""))
+        log(f"[coordinator] shard {key + 1}/{cfg.shards} archived to {result['destination']}")
 
-    def archive_needed() -> bool:
-        """Is the disk short for a start that was held back (or, with ``--archive-when-free-gb-below``, below that line)?"""
-        if space.enabled and space_hold["start"] is not None and not space.admit(*space_hold["start"]).ok:
-            return True
-        return campaign._low_disk(cfg, state, archive)          # the older between-shards floor, or the --archive-when-free-gb-below line
+    def archive_files() -> tuple[Path, Path, Path]:
+        return adir / "worker.json", adir / "control.json", adir / "result.json"
+
+    def write_control(mode: str) -> None:
+        control = archive_files()[1]
+        tmp = control.with_name(control.name + ".tmp")
+        tmp.write_text(json.dumps({"mode": mode, "utc": _now()}), encoding="utf-8")
+        os.replace(tmp, control)
+        arch["mode"] = mode
+
+    def archive_mode() -> str:
+        """``normal`` (no bound, normal priority) when the disk of the active shards is under the floor plus ``archive_escalate_gb``
+        (and until it is ``ARCHIVE_ESCALATE_RELAX_GB`` above that line), or when every stage is done; else ``idle``."""
+        if all(e["stages"]["favicon"]["status"] == "done" for e in shards.values()):
+            return "normal"                               # nothing else uses the disks any more
+        free = space.free()
+        if free is None:
+            return arch["mode"]
+        line = (space.floor_gb + archive_escalate_gb) * campaign.GIB
+        return "normal" if free < line or (arch["mode"] == "normal" and free < line + ARCHIVE_ESCALATE_RELAX_GB * campaign.GIB) else "idle"
+
+    def archive_wanted() -> bool:
+        """With ``--archive-when-free-gb-below`` the child works only below that line (or while the floor holds a start back);
+        without it finished shards are moved as soon as they exist."""
+        return archive.free_gb_below is None or space_hold["reason"] == "floor" or campaign._low_disk(cfg, state, archive)
+
+    def archive_next() -> int | None:
+        candidates = campaign.archive_candidates(state)
+        for key in list(archive_fault):
+            if key not in candidates:                     # exported by hand, or its directory is gone: nothing to retry
+                archive_fault.pop(key)
+        if archive_fault:
+            due = [k for k in sorted(archive_fault) if archive_fault[k]["retry_at"] <= clock()]
+            return due[0] if due else None
+        return candidates[0] if candidates and archive_wanted() else None
+
+    def archive_start(key: int) -> None:
+        nonlocal dirty
+        worker, control, result = archive_files()
+        adir.mkdir(parents=True, exist_ok=True)
+        result.unlink(missing_ok=True)
+        write_control(archive_mode())
+        entry = state["shard_states"][str(key)]
+        proc = spawn(archive_command(Path(entry["run_dir"]), archive.dest, result, control, archive_rate, archive.remove_source,
+                                          bool(getattr(cfg, "compact_outputs", False))), ())
+        pid = getattr(proc, "pid", None)
+        campaign._write_json(worker, {"owner_pid": pid, "shard": key, "run_dir": entry["run_dir"], "started_at": _now(),
+                                      **(process_identity(pid) or {"owner_start": None, "owner_boot": None})}, compact=True)
+        arch["job"] = SimpleNamespace(shard=key, proc=proc, born=clock(), run_dir=entry["run_dir"])
+        meas.decision(key, None, "archive_start", "finished shard waits for the archive disk", mode=arch["mode"], rate_mb_per_s=archive_rate,
+                      retry=key in archive_fault)
+        log(f"[coordinator] archiving shard {key + 1}/{cfg.shards} in the background (pid {pid}, {arch['mode']} mode)")
+        dirty = True
+
+    def archive_settle(job: Any, rc: int) -> None:
+        worker, _, result_file = archive_files()
+        worker.unlink(missing_ok=True)
+        arch["ended"] = True
+        try:
+            data = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        if rc == 0 and data.get("status") == "done" and data.get("run_dir") == str(job.run_dir) and data.get("destination"):
+            exported(job.shard, data)
+            return
+        if stopping is not None:
+            if rc > 0 and data.get("status") == "failed":      # a refusal that is not a result of the stop: kept as a note, not counted as a fault
+                note_text = str(data.get("error"))[:300]
+                meas.move(job.shard, "archive", job.run_dir, archive.dest, None, data.get("seconds"), "failed", note_text)
+                meas.decision(job.shard, None, "archive_refused_during_stop", note_text)
+                log(f"[coordinator] the archive of shard {job.shard + 1}/{cfg.shards} was refused while the campaign was stopping ({note_text}); "
+                    "the shard stays on the active disk")
+                return
+            log(f"[coordinator] the archive of shard {job.shard + 1}/{cfg.shards} was interrupted by the stop; it starts again with the next run")
+            return
+        how = (data.get("error") if data.get("status") == "failed" else None) or (
+            f"the archive process was killed by signal {-rc}" if rc < 0
+            else f"the archive process exited with code {rc}" + (" without a result" if rc == 0 else ""))
+        export_failed(job.shard, str(how), data.get("seconds"))
+
+    def archive_pass() -> None:
+        """Poll the archive child, keep its mode in step with the free space, and start the next one when none runs. Nothing
+        here waits for the child: a pass costs a poll, a free-space read and, at most, one process start."""
+        if archive is None:
+            return
+        job = arch["job"]
+        if job is not None and (rc := job.proc.poll()) is not None:
+            arch["job"] = None
+            archive_settle(job, rc)
+        if arch["job"] is not None:
+            want = archive_mode()
+            if want != arch["mode"]:
+                write_control(want)
+                free = space.free()
+                meas.decision(arch["job"].shard, None, "archive_mode", f"archive child set to {want} mode",
+                              free_gb=None if free is None else round(free / campaign.GIB, 1), floor_gb=space.floor_gb,
+                              escalate_gb=archive_escalate_gb)
+                log(f"[coordinator] the archive child runs in {want} mode")
+            return
+        if stopping is None and halted is None and (key := archive_next()) is not None:
+            archive_start(key)
+
+    def archive_pending() -> bool:
+        """Is an archive child running, waiting for its retry after a fault, or about to be started? The campaign does not end
+        as complete while it is: a shard that could not be archived stays on the active disk and is tried again."""
+        return archive is not None and (arch["job"] is not None or bool(archive_fault)
+                                        or (archive_wanted() and bool(campaign.archive_candidates(state))))
+
+    def finished_sizes() -> None:
+        """Take the size of every finished shard from the background measurement (the coordinator never walks the tree itself)."""
+        nonlocal dirty
+        if sizer is None:
+            return
+        for entry in shards.values():
+            if (campaign.shard_phase(entry) == "finished" and not entry.get("disk_bytes") and not entry.get("archived_to")
+                    and entry.get("run_dir") and Path(entry["run_dir"]).is_dir()):
+                value = sizer.peek(entry["run_dir"])
+                if value is None:
+                    sizer.request(entry["run_dir"])
+                else:
+                    entry["disk_bytes"] = value
+                    dirty = True
 
     def space_pass() -> None:
-        """Export finished shards while a start is held back for space, try failed exports again when due, and record each
-        pause and resume of the starts (decisions.csv and a log line)."""
+        """Record each pause and resume of the starts (decisions.csv and a log line); the archive itself runs in ``archive_pass``."""
         nonlocal dirty
-        space_pass_exports["n"] = 0
-        one = lambda: space_pass_exports["n"] == 0              # noqa: E731  one export per pass: the loop must poll, beat and watch in between
-        if archive is not None:
-            due = {k for k, f in archive_fault.items() if f["retry_at"] <= clock()}
-            if due:
-                before = set(archive_fault)
-                campaign.archive_finished(cfg, state, archive, log, low=one, only=due, on_move=exported, on_fail=export_failed, clock=clock)
-                for key in due & before:                 # gone from the candidates (exported by hand, directory removed): nothing to retry
-                    if key in archive_fault and archive_fault[key]["retry_at"] <= clock():
-                        archive_fault.pop(key)
-            elif not archive_fault and archive_needed():
-                campaign.archive_finished(cfg, state, archive, log, low=lambda: one() and archive_needed(), on_move=exported, on_fail=export_failed, clock=clock)
         reason = "archive_failed" if archive_fault else space_hold["reason"]
         if reason == space_state["reason"]:
             return
@@ -1001,6 +1176,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 for (i, name) in jobs:
                     shards[i]["stages"][name]["heartbeat"] = _now()
                 dirty = True
+            arch["ended"] = False
             blocked_zmap: str | None = None
             capped = False                      # the next sweep waits for the look-ahead cap
             starved["now"] = False
@@ -1053,6 +1229,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                 look_gate["sweeps_starved"] += 1       # counted once per spell, not once per pass
                 dirty = True
             starved["on"] = starved["now"]
+            archive_pass()
+            finished_sizes()
             if stopping is None and halted is None:
                 space_pass()
                 lookahead_pass(capped, nxt[0] if nxt else None)
@@ -1067,9 +1245,9 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             if not jobs:
                 if stopping is not None or halted is not None:
                     break
-                if all(e["stages"]["favicon"]["status"] == "done" for e in shards.values()):
+                if all(e["stages"]["favicon"]["status"] == "done" for e in shards.values()) and not archive_pending():
                     break
-                if blocked_zmap is not None and not (archive is not None and (archive_fault or space_pass_exports["n"] or campaign.archive_candidates(state))) and not any(
+                if blocked_zmap is not None and not (archive is not None and (archive_fault or arch["job"] is not None or arch["ended"] or campaign.archive_candidates(state))) and not any(
                         st["status"] == "pending" and (st.get("not_before") or 0) > clock()
                         for e in shards.values() for st in e["stages"].values()):
                     # nothing else is running and the sweeps are held back: report why and end resumable
@@ -1084,7 +1262,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
                               "detail": f"{len(skipped_failed)} stage(s) failed and were skipped: "
                                         + "; ".join(f"{f['stage']} of shard {f['shard']}" for f in skipped_failed)[:300]}
                     break
-                if (space_hold["reason"] == "floor" and not archive_fault and not space_pass_exports["n"]
+                if (space_hold["reason"] == "floor" and not archive_fault and arch["job"] is None and not arch["ended"]
                         and not (archive is not None and campaign.archive_candidates(state))
                         and not any(st["status"] == "pending" and (st.get("not_before") or 0) > clock()
                                     for e in shards.values() for st in e["stages"].values())):
@@ -1105,6 +1283,16 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
             look_gate.update(paused=None, since=_now())
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if arch["job"] is not None:                    # a copy under way ends with the coordinator; the next run reuses what it wrote
+            if arch["job"].proc.poll() is None:
+                _kill_tree(arch["job"].proc)
+            with contextlib.suppress(OSError):
+                arch["job"].proc.wait()
+            archive_files()[0].unlink(missing_ok=True)
+        if sizer is not None:
+            sizer.wait_idle(2.0)                       # the last finished shard gets its size before the state is written
+            finished_sizes()
+            sizer.close()
         for j in jobs.values():                        # only reached on an unexpected error: leave nothing running
             _kill_tree(j.proc)
             with contextlib.suppress(OSError):

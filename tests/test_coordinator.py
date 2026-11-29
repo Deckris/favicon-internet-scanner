@@ -1,6 +1,7 @@
 """Decoupled campaigns: scheduling, retries, hard stops and resume, with fake stage workers instead of real processes."""
 import json
 import os
+import re
 import signal
 from pathlib import Path
 
@@ -62,6 +63,78 @@ class FakeProc:
         return self.rc
 
 
+class FakeArchive:
+    """Stands in for the archive-worker processes: each lives for a number of polls of the coordinator, reads the control file the
+    way the real worker does, then writes the result record (or a failure) and ends. ``fail`` is how many starts fail first."""
+
+    def __init__(self, cluster, clock, polls=2, fail=0, on_done=None, nbytes=5 << 30, next_pid=50000):
+        self.cluster, self.clock, self.polls, self.fail, self.on_done, self.nbytes = cluster, clock, polls, fail, on_done, nbytes
+        self.procs, self.next_pid = [], next_pid
+        self.fail_text = "OSError: the destination is not available"
+        cluster.archive_spawn = self.spawn
+
+    def spawn(self, cmd, pass_fds):
+        assert pass_fds == () and cmd[3] == "archive-worker"
+        assert not [p for p in self.procs if p.rc is None], "two archive processes at once"
+        self.next_pid += 1
+        arg = lambda flag: cmd[cmd.index(flag) + 1]                          # noqa: E731
+        proc = FakeArchiveProc(self, cmd, Path(cmd[4]), Path(cmd[5]), Path(arg("--result")), Path(arg("--control")), self.next_pid)
+        self.procs.append(proc)
+        self.cluster.events.append(("start", "archive", proc.shard))
+        return proc
+
+
+class FakeArchiveProc:
+    def __init__(self, archive, cmd, run_dir, dest, result, control, pid):
+        self.archive, self.cmd, self.run_dir, self.dest, self.result, self.control, self.pid = archive, cmd, run_dir, dest, result, control, pid
+        self.shard = int(re.search(r"-s(\d+)of", str(run_dir)).group(1))
+        self.left, self.rc, self.signals, self.modes = archive.polls, None, [], []
+        self.started = archive.clock()
+        self.rate = float(cmd[cmd.index("--rate-mb-s") + 1])
+
+    def _mode(self):
+        try:
+            return json.loads(self.control.read_text()).get("mode")
+        except (OSError, ValueError):
+            return None
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        self.rc = -int(sig)
+
+    def kill(self):
+        self.rc = -9
+
+    def wait(self):
+        return self.rc
+
+    def poll(self):
+        self.archive.cluster.polls += 1
+        assert self.archive.cluster.polls < 20000, "the coordinator does not terminate"
+        if self.rc is not None:
+            return self.rc
+        mode = self._mode()
+        if not self.modes or self.modes[-1] != mode:
+            self.modes.append(mode)
+        self.left -= 1
+        if self.left > 0:
+            return None
+        if self.archive.fail > 0:
+            self.archive.fail -= 1
+            self.result.write_text(json.dumps({"status": "failed", "error": self.archive.fail_text, "seconds": 1.0}))
+            self.rc = 4
+            return self.rc
+        removed = "--remove-source" in self.cmd
+        self.result.write_text(json.dumps({"status": "done", "run_dir": str(self.run_dir), "destination": str(self.dest / self.run_dir.name),
+                                           "bytes": self.archive.nbytes, "removed_source": removed, "seconds": self.archive.clock() - self.started,
+                                           "escalated": "normal" in self.modes}))
+        if self.archive.on_done:
+            self.archive.on_done(self)
+        self.archive.cluster.events.append(("done", "archive", self.shard))
+        self.rc = 0
+        return self.rc
+
+
 class Cluster:
     """Stands in for the stage-worker processes: each lives for a number of polls, then writes what the real stage would."""
 
@@ -69,11 +142,15 @@ class Cluster:
         self.cfg, self.durations, self.fail = cfg, durations or {}, fail or {}
         self.procs, self.polls, self.next_pid = [], 0, 40000
         self.events = []
+        self.archive_spawn = None
 
     def duration(self, stage, shard):
         return self.durations.get((stage, shard), {"zmap": 3, "network": 4, "favicon": 2}[stage])
 
     def spawn(self, cmd, pass_fds):
+        if "archive-worker" in cmd:
+            assert self.archive_spawn is not None, "an archive worker was started without a fake for it"
+            return self.archive_spawn(cmd, pass_fds)
         assert "stage-worker" in cmd
         stage, shard, run_dir = cmd[cmd.index("--stage") + 1], int(cmd[cmd.index("--shard") + 1]), cmd[cmd.index("--run-dir") + 1]
         if stage == "zmap":
