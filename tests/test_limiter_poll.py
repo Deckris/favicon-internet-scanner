@@ -108,6 +108,7 @@ def test_the_client_hands_back_the_daemon_hint(tmp_path):
     reply = {"ok": True, "granted": False, "reason": "full"}
     client.try_acquire({"10.0.0": 1}, ips=["10.0.0.1"])
     assert client.wait_hint() is None
+    client._full.clear()                  # the "full" answer above is remembered for a moment
     reply = {"ok": True, "granted": True}
     assert client.try_acquire({"10.0.0": 1}, ips=["10.0.0.1"]) is True
     assert client.wait_hint() is None
@@ -116,4 +117,4 @@ def test_the_client_hands_back_the_daemon_hint(tmp_path):
 def test_an_unreachable_daemon_gives_the_retry_delay_as_hint(tmp_path):
     client = LimiterClient(str(tmp_path / "absent.sock"), 4, 5.0, connect_timeout=0.1, retry_after=3.0)
     assert client.try_acquire({"10.0.0": 1}, ips=["10.0.0.1"]) is False
-    assert 0 < client.wait_hint() <= 3.0
+    assert 0 < client.wait_hint() <= 3.0 * 1.5          # the reconnect delay is spread by up to half
