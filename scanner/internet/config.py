@@ -188,12 +188,15 @@ MEASURE_KEYS = tuple(MEASURE_DEFAULTS)
 # checksum and of the stored config; they are kept apart from TUNING_DEFAULTS because the manifest of every shard records the
 # tuning values and a new key there would change every manifest.
 #   archive_mb_per_s: bound on the bytes per second the process writes to, and reads back from, the archive disk (0 = no bound).
-#     An estimate: a rotating disk sustains about 100 to 200 MB/s of sequential transfer; at an assumed 120 MB/s a stream of
-#     12 MB/s keeps that disk about 10 % busy from the archive alone. The write and the read-back each run at this rate, one
-#     after the other, so the load never adds up.
+#     The write and the read-back each run at this rate, one after the other, so the load never adds up. With a rate R the
+#     transfer of S bytes takes S / R seconds per pass, and the share of the disk's own sequential rate D that it uses is R / D.
+#   archive_file_min_kib: floor F, in KiB, charged for every file that is copied or read back: a file of s bytes costs
+#     max(s, F) bytes against the rate bound, so a small file pays the transfer time of F bytes. A file costs the disk roughly
+#     as much as F bytes of sequential transfer however small it is, so the floor keeps a shard of very many small files from
+#     going through at a far higher load than its byte count says. 0 charges the true size only.
 #   archive_escalate_gb: when the free space on the disk of the active shards is below min_free_gb plus this many GB, the process
 #     runs at normal priority without the bound until the space is back.
-ARCHIVE_DEFAULTS: dict[str, float] = {"archive_mb_per_s": 12.0, "archive_escalate_gb": 20.0}
+ARCHIVE_DEFAULTS: dict[str, float] = {"archive_mb_per_s": 12.0, "archive_file_min_kib": 64.0, "archive_escalate_gb": 20.0}
 ARCHIVE_KEYS = tuple(ARCHIVE_DEFAULTS)
 
 # The memory limits of the decoupled coordinator (see the coordinator module documentation). Like the archive knobs they stay out of the checksum
@@ -287,6 +290,7 @@ def _archive_knobs(ops: dict[str, Any]) -> SimpleNamespace:
     get = lambda key: ops.get(key, ARCHIVE_DEFAULTS[key])      # noqa: E731
     return SimpleNamespace(
         archive_mb_per_s=_float(_number(get("archive_mb_per_s"), "operations.archive_mb_per_s"), "operations.archive_mb_per_s", 0.0, 10**5),
+        archive_file_min_kib=_float(_number(get("archive_file_min_kib"), "operations.archive_file_min_kib"), "operations.archive_file_min_kib", 0.0, 65536.0),
         archive_escalate_gb=_float(_number(get("archive_escalate_gb"), "operations.archive_escalate_gb"), "operations.archive_escalate_gb", 0.0, 10**6),
     )
 

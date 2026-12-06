@@ -141,6 +141,16 @@ def _positive_float(text: str) -> float:
     return value
 
 
+def _file_min_kib(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"`{text}` is not a number") from None
+    if not 0.0 <= value <= 65536.0:                 # also false for nan
+        raise argparse.ArgumentTypeError(f"`{text}` must be between 0 and 65536")
+    return value
+
+
 PROFILE_FLAGS = ("cores", "memory_gb", "max_open_files", "zgrab_senders", "zgrab_parallel_batches", "zgrab_batch_size",
                  "dns_threads", "favicon_workers", "favicon_processes", "favicon_max_active_requests",
                  "favicon_stage_max_seconds", "overlap_tls_with_zmap")
@@ -534,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="archive-worker: compact a shard that is not compacted yet, and refuse it when that does not work")
     ap.add_argument("--rate-mb-s", type=float, default=0.0, metavar="MB",
                     help="archive-worker: bound on the MB per second written to and read back from the destination (0 = no bound)")
+    ap.add_argument("--file-min-kib", type=_file_min_kib, default=None, metavar="KIB",
+                    help="archive-worker: floor in KiB charged against the rate bound for every file copied or read back (default: the built-in floor)")
     ap.add_argument("--retry-failed", action="store_true",
                     help="campaign --decoupled: give stages that failed in an earlier run fresh attempts (without it they stay failed "
                          "and the campaign ends at once)")
@@ -622,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             return archive.EXIT_FAILED
         return archive.run_worker(args.run_dir, args.dest, args.result, control_path=args.control, rate_mb_per_s=args.rate_mb_s,
                                   remove_source=args.remove_source, require_compaction=args.require_compaction,
+                                  file_min_kib=args.file_min_kib,
                                   log=lambda text: print(text, flush=True))
     if args.command == "export-network":
         if args.run_dir is None or args.dest is None:

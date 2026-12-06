@@ -131,7 +131,7 @@ def test_lookahead_zero_switches_the_cap_off_and_keeps_the_checksum(tmp_path):
     assert cfg.tuning.lookahead_shards == 0 and cfg.checksum == base.checksum
 
 
-ARCHIVE_CHANGED = {"archive_mb_per_s": 30.0, "archive_escalate_gb": 35.0}
+ARCHIVE_CHANGED = {"archive_mb_per_s": 30.0, "archive_file_min_kib": 16.0, "archive_escalate_gb": 35.0}
 
 
 def test_the_archive_knobs_are_left_out_of_the_checksum_wherever_they_are_set():
@@ -156,7 +156,8 @@ def test_changed_archive_knobs_keep_the_checksum_and_take_effect(tmp_path):
 
 
 @pytest.mark.parametrize("key, value", [("archive_mb_per_s", -1), ("archive_mb_per_s", "fast"), ("archive_mb_per_s", True),
-                                        ("archive_escalate_gb", -5), ("archive_escalate_gb", "20")])
+                                        ("archive_escalate_gb", -5), ("archive_escalate_gb", "20"),
+                                        ("archive_file_min_kib", -1), ("archive_file_min_kib", 65537), ("archive_file_min_kib", "64")])
 def test_a_bad_archive_knob_value_is_refused(tmp_path, key, value):
     with pytest.raises(ConfigError, match=key):
         load_config(_rewrite(tmp_path, lambda d: d["operations"].update({key: value})))
