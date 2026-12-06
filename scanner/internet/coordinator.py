@@ -151,6 +151,7 @@ EGRESS_UNKNOWN_LIMIT = 3        # consecutive failed egress lookups tolerated be
 STOP_GRACE_SECONDS = 120.0
 FETCH_POLL_SECONDS = 10.0             # the record log of a running favicon stage is looked at this often at most
 ARCHIVE_DIR = "archive"               # in the campaign directory: worker.json, control.json, result.json of the archive child
+ARCHIVE_FILE_MIN_KIB_DEFAULT = 64.0     # operations.archive_file_min_kib default; the worker is told only when the knob differs
 ARCHIVE_ESCALATE_RELAX_GB = 10.0      # the child goes back to low priority only when the free space is this much above the line that escalated it
 
 
@@ -364,10 +365,11 @@ def record_log_signature(run_dir: Path) -> tuple[int, int] | None:
 
 
 def archive_command(run_dir: Path, dest: Path, result: Path, control: Path, rate_mb_per_s: float, remove_source: bool,
-                    require_compaction: bool = False, cfg: Any = None) -> list[str]:
+                    require_compaction: bool = False, cfg: Any = None, file_min_kib: float | None = None) -> list[str]:
     cmd = [sys.executable, "-m", "scanner.internet", "archive-worker", str(run_dir), str(dest), "--result", str(result),
            "--control", str(control), "--rate-mb-s", repr(float(rate_mb_per_s)), "--parent-pid", str(os.getpid())]
     cmd += (["--remove-source"] if remove_source else []) + (["--require-compaction"] if require_compaction else [])
+    cmd += ["--file-min-kib", repr(float(file_min_kib))] if file_min_kib is not None else []
     return runner.parent_death_argv(cmd, "TERM", mechanism=runner.mechanism_for(cfg))
 
 
@@ -651,6 +653,7 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
     knobs = getattr(cfg, "archive_knobs", None)
     archive_rate = float(getattr(knobs, "archive_mb_per_s", 12.0))
     archive_escalate_gb = float(getattr(knobs, "archive_escalate_gb", 20.0))
+    archive_file_min_kib = float(getattr(knobs, "archive_file_min_kib", ARCHIVE_FILE_MIN_KIB_DEFAULT))
     adir = cdir / ARCHIVE_DIR
     arch_last: dict[str, Any] = {"shard": None, "run_dir": None}    # the shard the child is working on
     # the one archive child at a time, the mode written for it, and whether a child ended in this pass of the loop (what the
@@ -1145,7 +1148,8 @@ def _coordinate(cfg: Any, span: range, config_path: Path, confirm: str | None, l
         write_control(archive_mode())
         entry = state["shard_states"][str(key)]
         proc = spawn(archive_command(Path(entry["run_dir"]), archive.dest, result, control, archive_rate, archive.remove_source,
-                                          bool(getattr(cfg, "compact_outputs", False)), cfg), ())
+                                          bool(getattr(cfg, "compact_outputs", False)), cfg,
+                                          None if archive_file_min_kib == ARCHIVE_FILE_MIN_KIB_DEFAULT else archive_file_min_kib), ())
         pid = getattr(proc, "pid", None)
         campaign._write_json(worker, {"owner_pid": pid, "shard": key, "run_dir": entry["run_dir"], "started_at": _now(),
                                       **(process_identity(pid) or {"owner_start": None, "owner_boot": None})}, compact=True)
